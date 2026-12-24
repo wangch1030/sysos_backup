@@ -12,6 +12,21 @@ import (
 )
 
 // Restore 把快照 id 恢复到 dest 目录，返回恢复的文件数与字节数。
+func Restore(repo Repository, id, dest string) (int, int64, error) {
+	return RestoreWith(repo, id, dest, nil)
+}
+
+// RestoreWith 与 Restore 相同，但带进度回调（每个文件完成后调用，
+// 参数为已恢复文件数与总文件数；cb 可为 nil）。
+func RestoreWith(repo Repository, id, dest string, cb func(done, total int64)) (int, int64, error) {
+	snap, err := repo.LoadSnapshot(id)
+	if err != nil {
+		return 0, 0, err
+	}
+	return RestoreSnapshotWith(repo, snap, dest, cb)
+}
+
+// RestoreSnapshot 把快照恢复到 dest 目录（无进度回调）。
 //
 // 快照元数据视为不可信输入（可能来自被篡改的文件或网络），因此：
 //   - 每个路径都必须落在 dest 之内：拒绝绝对路径与任何 ".." 分量；
@@ -21,16 +36,12 @@ import (
 //     也不会破坏目标位置上原有的完整文件。
 //
 // 遇到块缺失/损坏或不安全路径时立即中止并报错。
-func Restore(repo Repository, id, dest string) (int, int64, error) {
-	snap, err := repo.LoadSnapshot(id)
-	if err != nil {
-		return 0, 0, err
-	}
-	return RestoreSnapshot(repo, snap, dest)
+func RestoreSnapshot(repo Repository, snap *storage.Snapshot, dest string) (int, int64, error) {
+	return RestoreSnapshotWith(repo, snap, dest, nil)
 }
 
-// RestoreSnapshot 与 Restore 相同，但恢复一个已加载的快照。
-func RestoreSnapshot(repo Repository, snap *storage.Snapshot, dest string) (int, int64, error) {
+// RestoreSnapshotWith 恢复一个已加载的快照，带进度回调。
+func RestoreSnapshotWith(repo Repository, snap *storage.Snapshot, dest string, cb func(done, total int64)) (int, int64, error) {
 	destAbs, err := filepath.Abs(dest)
 	if err != nil {
 		return 0, 0, err
@@ -73,6 +84,9 @@ func RestoreSnapshot(repo Repository, snap *storage.Snapshot, dest string) (int,
 		}
 		files++
 		bytes += n
+		if cb != nil {
+			cb(int64(files), int64(len(snap.Files)))
+		}
 	}
 	return files, bytes, nil
 }

@@ -66,7 +66,8 @@ go test ./...
 → 写快照元数据（文件树 → 块清单 + 统计）
 ```
 
-存储格式、分块参数与安全设计的详细说明见 [docs/design.md](docs/design.md)。
+存储格式、分块参数与安全设计的详细说明见 [docs/design.md](docs/design.md)；
+每个机制"为什么这样做、代价与边界"的完整推导见 [docs/principles.md](docs/principles.md)（原理详解）。
 
 ## Roadmap
 

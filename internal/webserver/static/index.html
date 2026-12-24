@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sysos_backup 控制台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <div class="login-card">
+    <h1>sysos_backup</h1>
+    <p class="muted">备份一体机 · Web 控制台</p>
+    <input id="login-pass" type="password" placeholder="控制台口令" autocomplete="current-password">
+    <button id="login-btn" class="primary">登 录</button>
+    <p id="login-err" class="error hidden"></p>
+  </div>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">sysos_backup<span>控制台</span></div>
+    <nav>
+      <a data-view="overview" class="active">概览</a>
+      <a data-view="snapshots">文件快照</a>
+      <a data-view="images">镜像</a>
+      <a data-view="tasks">任务</a>
+      <a data-view="hosts">主机</a>
+    </nav>
+    <div class="sidebar-foot">
+      <span id="foot-version" class="muted"></span>
+      <a id="logout" class="muted">退出登录</a>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <h2 id="page-title">概览</h2>
+      <div class="actions">
+        <button id="btn-backup" class="primary">新建备份</button>
+        <button id="btn-image-backup">新建镜像备份</button>
+        <button id="btn-verify">校验</button>
+      </div>
+    </header>
+    <section id="content" class="content"></section>
+  </main>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <header><span id="modal-title"></span><a id="modal-close" class="modal-close">×</a></header>
+    <div id="modal-body" class="modal-body"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

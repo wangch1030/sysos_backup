@@ -20,6 +20,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"sysos_backup/internal/agentclient"
 	"sysos_backup/internal/server"
 	"sysos_backup/internal/version"
+	"sysos_backup/internal/webserver"
 	"sysos_backup/storage"
 )
 
@@ -69,6 +71,8 @@ func main() {
 		err = cmdRemoteRestore(os.Args[2:])
 	case "remote-images":
 		err = cmdRemoteImages(os.Args[2:])
+	case "web":
+		err = cmdWeb(os.Args[2:])
 	case "version":
 		fmt.Println("sysos_backup", version.Version, version.Commit)
 	case "help", "-h", "--help":
@@ -876,6 +880,35 @@ func printBackupSummary(snap *storage.Snapshot, start time.Time) {
 			fmt.Fprintf(os.Stderr, "  - %s: %s\n", e.Path, e.Err)
 		}
 	}
+}
+
+func cmdWeb(args []string) error {
+	fs := flag.NewFlagSet("web", flag.ExitOnError)
+	addr := fs.String("addr", ":8080", "监听地址")
+	passFile := fs.String("password-file", "", "控制台口令文件（缺省使用 <仓库目录>/web-password，不存在则生成）")
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup web serve <仓库目录> [--addr :8080] [--password-file 文件]")
+	}
+	if fs.Arg(0) != "serve" && fs.NArg() >= 1 && fs.Arg(0) != "serve" {
+		// 允许省略 serve：`web <仓库目录>`
+	}
+	dir := fs.Arg(0)
+	if dir == "serve" {
+		if fs.NArg() < 2 {
+			return fmt.Errorf("用法: sysos_backup web serve <仓库目录> [--addr :8080]")
+		}
+		dir = fs.Arg(1)
+	}
+	srv, err := webserver.New(webserver.Config{RepoDir: dir, Addr: *addr, PasswordFile: *passFile})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Web 控制台启动: http://%s（仓库 %s）\n", *addr, dir)
+	fmt.Println("浏览器打开上述地址即可登录；口令见仓库目录下的 web-password（权限 0600）。")
+	return http.ListenAndServe(*addr, srv.Handler())
 }
 
 func cmdKeyExport(args []string) error {
