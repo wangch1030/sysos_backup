@@ -200,9 +200,33 @@ config.json 的存在与 KDF 参数。未泄露：任何内容、路径、元数
 - **仓库密钥**：`server keygen` 生成团队密钥（32 字节 hex），分发到各 agent
   （`--repo-key`）；一旦丢失，全部远程备份不可恢复——与静态加密同一纪律。
 
-已知边界（v1）：连接级会话（一连接一备份任务）；逐块同步请求-响应（未流水线化）；
-快照文档整体上传（百万文件级需 pack 化，与本地引擎同一排期）；
-恢复在 agent 本机执行（跨机恢复 = 在目标机运行 agent 指向同一服务端）。
+### 8.1 服务端任务编排（常驻 agent）
+
+一体机语义的核心：服务端不等待客户端上门，而是**主动派发任务**。
+
+- **常驻 agent**（`agent run`，`internal/agentd`）：与服务端保持一条 mTLS
+  连接（hello 带 `agent=true`），循环接收任务帧并执行：`backup` / `restore` /
+  `image-backup` / `image-restore`；执行期间经同一连接读写仓库数据
+  （RemoteRepository）并回传 `task-progress` / `task-result` 帧；30s 心跳。
+  断线由进程内重连 + systemd `Restart=always` 双保险。
+- **任务编排**（`internal/server`）：连接注册表（host → 活跃连接）+ 任务
+  记录（queued/running/done/error、进度、结果）。连接断开时该主机未完成任务
+  标记失败；agent 重连后可重新派发。任务记录在内存中（产物在存储中）。
+- **异机恢复**：源主机与目标主机只是两条派发记录——A 机 `backup` 产生的
+  快照 ID，派发到 B 机 `restore` 即可；镜像同理（镜像元数据经
+  `image-save`/`image-load` 登记到服务端 `images.json`，任何持团队密钥的
+  agent 都能按 ID 取到）。E2E 加密不受影响：B 机用同一团队密钥解密。
+- **管理 API**（`server run --admin-addr`）：令牌鉴权（`<服务目录>/admin-token`，
+  0600 首启生成）；`GET /agents`、`GET/POST /tasks`、`GET /tasks/{id}`。
+  控制台的任务/主机页集成是后续里程碑。
+- **写侧并发**：任务派发帧与请求回执可能并发写同一连接，客户端/服务端
+  写侧均加锁；心跳与任务进度帧为 fire-and-forget（服务端不回帧），
+  避免污染请求/响应流。
+
+已知边界（v1）：逐块同步请求-响应（未流水线化）；快照文档整体上传
+（百万文件级需 pack 化，与本地引擎同一排期）；单连接串行执行任务
+（长任务期间新任务排队，帧缓冲在 TCP 流中）；`web serve` 控制台与
+`server run` mTLS 服务目前是两套目录/两个进程，一体化在后续里程碑。
 
 ## 9. 测试
 

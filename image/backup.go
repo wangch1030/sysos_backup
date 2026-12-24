@@ -39,7 +39,7 @@ type Progress struct {
 //     仅靠零块检测跳空，并在布局中标记 FullDiskScan；
 //   - 分区内按固定块（storage.ImageBlockSize）切分，全零块直接丢弃
 //     （恢复时按零处理），其余块进入仓库去重。
-func Backup(repo *storage.Repo, sourcePath, tag string, opts Options) (*storage.ImageMeta, error) {
+func Backup(repo Repository, sourcePath, tag string, opts Options) (*storage.ImageMeta, error) {
 	f, size, err := OpenSource(sourcePath)
 	if err != nil {
 		return nil, err
@@ -142,7 +142,7 @@ func (s *sizeReaderAt) File() *os.File                          { return s.f }
 
 // runBuilder 累计采集统计并把连续非零块合并为 Extent。
 type runBuilder struct {
-	repo     *storage.Repo
+	repo     Repository
 	meta     *storage.ImageMeta
 	progress func(Progress)
 	last     time.Time

@@ -28,7 +28,7 @@ type RestoreOptions struct {
 // 注意：本工具只负责字节级回放与结构回写。BMR 的最后一步是"能启动"——
 // Windows 的 BCD/驱动注入、Linux 的 GRUB 重装需按 docs/design.md 的
 // 裸机恢复清单执行（恢复介质里程碑）。
-func Restore(repo *storage.Repo, id, targetPath string, opts RestoreOptions) (int64, error) {
+func Restore(repo Repository, id, targetPath string, opts RestoreOptions) (int64, error) {
 	meta, err := repo.LoadImage(id)
 	if err != nil {
 		return 0, err
@@ -37,7 +37,7 @@ func Restore(repo *storage.Repo, id, targetPath string, opts RestoreOptions) (in
 }
 
 // RestoreImage 与 Restore 相同，但恢复一个已加载的镜像元数据。
-func RestoreImage(repo *storage.Repo, meta *storage.ImageMeta, targetPath string, opts RestoreOptions) (int64, error) {
+func RestoreImage(repo Repository, meta *storage.ImageMeta, targetPath string, opts RestoreOptions) (int64, error) {
 	f, err := OpenTarget(targetPath)
 	if err != nil {
 		return 0, err
@@ -120,7 +120,7 @@ func RestoreImage(repo *storage.Repo, meta *storage.ImageMeta, targetPath string
 
 // readRange 重建一段结构区：区域内按块清单（存于 Extents）读取。
 // 结构区在元数据里就是普通 Extents（采集时与分区同路），这里按区间拼装。
-func readRange(repo *storage.Repo, meta *storage.ImageMeta, r storage.ByteRange) ([]byte, error) {
+func readRange(repo Repository, meta *storage.ImageMeta, r storage.ByteRange) ([]byte, error) {
 	out := make([]byte, 0, r.Length)
 	for i := range meta.Extents {
 		e := &meta.Extents[i]

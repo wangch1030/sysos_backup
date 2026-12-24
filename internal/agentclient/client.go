@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"sysos_backup/internal/wire"
@@ -23,16 +24,53 @@ import (
 // DialTimeout 拨号与握手超时。
 const DialTimeout = 15 * time.Second
 
-// Client 一条到服务端的 mTLS 连接。
+// OpTimeout 单次帧操作的超时：握手后清除绝对期限，改为每个操作
+// 重新上弦——大备份流式传输可持续数小时，而单帧卡死 10 分钟即判异常。
+const OpTimeout = 10 * time.Minute
+
+// Client 一条到服务端 mTLS 连接。
+// 写侧加锁：agent 守护进程里心跳 goroutine 与任务执行 goroutine 并发写
+// （读侧始终只有一个 goroutine，无需锁）。
 type Client struct {
 	conn *tls.Conn
 	w    *bufio.Writer
 	r    *bufio.Reader
 	host string
+	wmu  sync.Mutex
 }
 
-// Dial 拨号并完成 hello 鉴权。hostID 必须与客户端证书的 CN 一致。
+// Dial 拨号并完成 hello 鉴权（一次性客户端：remote-backup 等命令）。
+// hostID 必须与客户端证书的 CN 一致。
 func Dial(addr, hostID string, certPEM, keyPEM, caPEM []byte) (*Client, error) {
+	c, err := dial(addr, hostID, certPEM, keyPEM, caPEM)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Hello(false); err != nil {
+		c.Close()
+		return nil, err
+	}
+	c.conn.SetDeadline(time.Time{}) // 握手完成：清除拨号期限，按操作上弦
+	return c, nil
+}
+
+// DialAgent 拨号并声明这是常驻 agent 连接（服务端进入任务派发模式，
+// 见 internal/agentd）。hostID 必须与客户端证书的 CN 一致。
+func DialAgent(addr, hostID string, certPEM, keyPEM, caPEM []byte) (*Client, error) {
+	c, err := dial(addr, hostID, certPEM, keyPEM, caPEM)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Hello(true); err != nil {
+		c.Close()
+		return nil, err
+	}
+	c.conn.SetDeadline(time.Time{}) // 常驻连接：无绝对期限，按操作上弦
+	return c, nil
+}
+
+// dial 建立 TLS 连接（不做 hello）。
+func dial(addr, hostID string, certPEM, keyPEM, caPEM []byte) (*Client, error) {
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("agent: 客户端证书加载失败: %w", err)
@@ -58,25 +96,58 @@ func Dial(addr, hostID string, certPEM, keyPEM, caPEM []byte) (*Client, error) {
 		conn.Close()
 		return nil, err
 	}
-	c := &Client{conn: conn, w: bufio.NewWriter(conn), r: bufio.NewReader(conn), host: hostID}
-	if _, err := c.call(&wire.Control{Op: "hello", Host: hostID}); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return c, nil
+	return &Client{conn: conn, w: bufio.NewWriter(conn), r: bufio.NewReader(conn), host: hostID}, nil
 }
 
 // Close 关闭连接。
 func (c *Client) Close() error { return c.conn.Close() }
 
+// Hello 发送 hello；agent=true 表示这是常驻 agent 连接（服务端进入任务派发模式）。
+func (c *Client) Hello(agent bool) error {
+	resp, err := c.call(&wire.Control{Op: "hello", Host: c.host, Agent: agent})
+	if err != nil {
+		return err
+	}
+	if resp.Session != c.host && resp.Session != "" {
+		return fmt.Errorf("agent: 服务端会话标识异常: %q", resp.Session)
+	}
+	return nil
+}
+
+// armDeadline 为本次阻塞操作重新设置超时（见 OpTimeout）。
+func (c *Client) armDeadline() {
+	_ = c.conn.SetDeadline(time.Now().Add(OpTimeout))
+}
+
+// Send 发送一个控制帧（不等响应）。
+func (c *Client) Send(ctrl *wire.Control) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.armDeadline()
+	if err := wire.WriteControl(c.w, ctrl); err != nil {
+		return err
+	}
+	return c.w.Flush()
+}
+
+// Recv 接收一个控制帧。
+func (c *Client) Recv() (*wire.Control, error) {
+	c.armDeadline()
+	return wire.ReadControl(c.r)
+}
+
 // call 发送控制请求并等待响应；!OK 时转为错误。
 func (c *Client) call(req *wire.Control) (*wire.Control, error) {
-	if err := wire.WriteControl(c.w, req); err != nil {
+	c.wmu.Lock()
+	err := wire.WriteControl(c.w, req)
+	if err == nil {
+		err = c.w.Flush()
+	}
+	c.wmu.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	if err := c.w.Flush(); err != nil {
-		return nil, err
-	}
+	c.armDeadline()
 	resp, err := wire.ReadControl(c.r)
 	if err != nil {
 		return nil, err
@@ -104,12 +175,16 @@ func (c *Client) StatMissing(digests []string) ([]string, error) {
 
 // PutChunk 上传一个已加密的块；返回是否新写入与落盘字节数。
 func (c *Client) PutChunk(digest string, blob []byte) (isNew bool, written int64, err error) {
-	if err := wire.WriteChunk(c.w, digest, blob); err != nil {
+	c.wmu.Lock()
+	err = wire.WriteChunk(c.w, digest, blob)
+	if err == nil {
+		err = c.w.Flush()
+	}
+	c.wmu.Unlock()
+	if err != nil {
 		return false, 0, err
 	}
-	if err := c.w.Flush(); err != nil {
-		return false, 0, err
-	}
+	c.armDeadline()
 	resp, err := wire.ReadControl(c.r)
 	if err != nil {
 		return false, 0, err
@@ -123,12 +198,16 @@ func (c *Client) PutChunk(digest string, blob []byte) (isNew bool, written int64
 // FetchChunk 按指纹拉取一个块（返回服务端存储的密文 blob，调用方解密）。
 // 服务端成功时直接回块帧，失败时回控制帧错误——两种响应都要处理。
 func (c *Client) FetchChunk(digest string) ([]byte, error) {
-	if err := wire.WriteControl(c.w, &wire.Control{Op: "fetch", Digests: []string{digest}}); err != nil {
+	c.wmu.Lock()
+	err := wire.WriteControl(c.w, &wire.Control{Op: "fetch", Digests: []string{digest}})
+	if err == nil {
+		err = c.w.Flush()
+	}
+	c.wmu.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	if err := c.w.Flush(); err != nil {
-		return nil, err
-	}
+	c.armDeadline()
 	tag, payload, err := wire.ReadFrame(c.r)
 	if err != nil {
 		return nil, err
@@ -205,6 +284,8 @@ var _ interface {
 	SaveSnapshot(s *storage.Snapshot) error
 	LoadSnapshot(id string) (*storage.Snapshot, error)
 	LatestSnapshotFor(host, source string) (*storage.Snapshot, error)
+	SaveImage(m *storage.ImageMeta) error
+	LoadImage(id string) (*storage.ImageMeta, error)
 } = (*RemoteRepository)(nil)
 
 // StatChunk 查询块是否存在（大小信息远程不可知，返回 0）。
@@ -298,6 +379,31 @@ func (r *RemoteRepository) LatestSnapshotFor(host, source string) (*storage.Snap
 		return nil, err
 	}
 	return r.decodeDoc(doc)
+}
+
+// SaveImage 把镜像元数据（明文 JSON）登记到服务端索引。
+// 镜像内容块已经本地加密上传；元数据与快照索引同一暴露模型。
+func (r *RemoteRepository) SaveImage(m *storage.ImageMeta) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = r.c.call(&wire.Control{Op: "image-save", Meta: b})
+	return err
+}
+
+// LoadImage 从服务端索引拉取镜像元数据（异机恢复的入口：
+// 源主机做的镜像，目标主机的 agent 也能按 ID 取到）。
+func (r *RemoteRepository) LoadImage(id string) (*storage.ImageMeta, error) {
+	resp, err := r.c.call(&wire.Control{Op: "image-load", ImageID: id})
+	if err != nil {
+		return nil, err
+	}
+	var m storage.ImageMeta
+	if err := json.Unmarshal(resp.Meta, &m); err != nil {
+		return nil, fmt.Errorf("agent: 镜像元数据解析失败: %w", err)
+	}
+	return &m, nil
 }
 
 func (r *RemoteRepository) decodeDoc(doc []byte) (*storage.Snapshot, error) {

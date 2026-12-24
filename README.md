@@ -15,8 +15,10 @@ sysos_backup 是一个用 Go 编写的内容寻址（content-addressed）备份�
 - **静态加密（可选）**：`init -crypto` 一条命令启用。AES-256-GCM，数据与
   快照元数据（含路径、权限）落盘前全部加密；口令经 scrypt 解锁仓库密钥
   （repokey 模式），密钥可导出离线保管；去重在加密仓库上照常工作。
-- **多机集中备份（server/agent）**：一台服务端集中存储，多台客户机经 mTLS
-  接入；块与快照在客户端本地加密后上传，服务端只见密文与索引（E2E）。
+- **多机集中备份（server/agent）**：一台服务端集中存储，任意主机安装代理
+  经 mTLS 接入；**服务端派发任务**——对任意主机做文件备份与整机镜像备份，
+  也可把恢复点派发到**其他主机**恢复（异机恢复）；块与快照在客户端本地
+  加密后上传，服务端只见密文与索引（E2E）。
 - **安全恢复**：恢复点即完整视图，恢复时逐块校验完整性；路径越界防护、
   符号链接/目录联接防写穿，被篡改的快照元数据会被拒绝。
 - **数据可靠**：写入全部原子落盘（临时文件 + fsync + rename），断电不会
@@ -78,10 +80,11 @@ go test ./...
 - [ ] 镜像一致性快照（Windows VSS / Linux LVM）
 - [ ] 裸机恢复介质（WinPE / Linux ISO）与引导修复
 - [x] server / agent 拆分（mTLS + 帧协议，E2E 加密，服务端只存密文与索引）
-- [ ] 定时策略与调度、通知
+- [x] 服务端任务编排：常驻 agent 守护进程、任务派发、异机恢复、管理 API
+- [x] 定时策略与调度、告警通知
+- [x] Web 控制台（总览/快照/镜像/任务/调度/主机）
 - [ ] pack 打包 + 垃圾回收 + 快照删除
 - [ ] 不可变存储（append-only）与恢复验证
-- [ ] Web 控制台
 
 欢迎通过 issue 讨论与贡献，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
@@ -94,7 +97,11 @@ go test ./...
 GOOS=linux GOARCH=amd64 go build -o sysos_backup ./cmd/sysos_backup
 sudo ./deploy/install.sh --binary ./sysos_backup
 
-# 客户端定时备份（systemd timer）
+# 客户端常驻 agent（服务端派发任务；systemd 守护）
+sudo cp deploy/systemd/sysos-backup-agentd.service /etc/systemd/system/
+sudo systemctl enable --now sysos-backup-agentd
+
+# 或者：客户端定时自跑备份（systemd timer）
 sudo cp deploy/systemd/sysos-backup-agent.{service,timer} /etc/systemd/system/
 sudo systemctl enable --now sysos-backup-agent.timer
 ```
@@ -121,6 +128,11 @@ point-in-time, with no resident client-side cache.
   missing chunks are written.
 - **Deduplication + compression**: global chunk-level dedup, zstd compression,
   SHA-256 verification on every read.
+- **Multi-host orchestration (server/agent)**: one server stores everything;
+  agents on arbitrary hosts connect over mTLS. The server **dispatches tasks**
+  — file and whole-disk image backup on any host, and restore of a recovery
+  point to **a different host** (cross-host restore). Chunks and snapshots are
+  encrypted client-side (E2E); the server only sees ciphertext and an index.
 - **Safe restores**: snapshots are complete logical views with integrity checks;
   path-escape protection, symlink/junction traversal protection, and validation
   of untrusted snapshot metadata.

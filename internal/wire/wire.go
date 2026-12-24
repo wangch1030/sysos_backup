@@ -31,18 +31,25 @@ const MaxDigestLen = 64
 
 // Control 是控制帧的 JSON 负载。
 type Control struct {
-	// Op 是操作名：hello / begin / stat / put / commit / list / get。
+	// Op 是操作名：hello / begin / stat / put / commit / list / get /
+	// image-save / image-load / ping / task / task-progress / task-result。
 	Op string `json:"op"`
 
 	// 请求字段
-	Host       string   `json:"host,omitempty"`        // hello：agent 主机标识（须与证书 CN 一致）
-	Tag        string   `json:"tag,omitempty"`         // begin：镜像/备份标签
-	Source     string   `json:"source,omitempty"`      // begin：备份源路径
-	Digests    []string `json:"digests,omitempty"`     // stat：待查询的块指纹
-	SnapshotID string   `json:"snapshot_id,omitempty"` // commit/get：快照 ID
-	DocB64     string   `json:"doc_b64,omitempty"`     // commit/get：加密后的快照文档（base64）
-	Files      int      `json:"files,omitempty"`       // commit：文件数
-	RawSize    int64    `json:"raw_size,omitempty"`    // commit：逻辑数据量
+	Host       string          `json:"host,omitempty"`        // hello：agent 主机标识（须与证书 CN 一致）
+	Tag        string          `json:"tag,omitempty"`         // begin：镜像/备份标签
+	Source     string          `json:"source,omitempty"`      // begin：备份源路径
+	Digests    []string        `json:"digests,omitempty"`     // stat：待查询的块指纹
+	SnapshotID string          `json:"snapshot_id,omitempty"` // commit/get：快照 ID
+	DocB64     string          `json:"doc_b64,omitempty"`     // commit/get：加密后的快照文档（base64）
+	Files      int             `json:"files,omitempty"`       // commit：文件数
+	RawSize    int64           `json:"raw_size,omitempty"`    // commit：逻辑数据量
+	ImageID    string          `json:"image_id,omitempty"`    // image-load：镜像 ID
+	Meta       json.RawMessage `json:"meta,omitempty"`        // image-save/image-load：镜像元数据（明文 JSON）
+
+	// agent 模式
+	Agent bool     `json:"agent,omitempty"` // hello：声明这是常驻 agent 连接
+	Task  *TaskMsg `json:"task,omitempty"`  // 任务派发 / 进度 / 结果
 
 	// 响应字段
 	Session string       `json:"session,omitempty"` // hello/begin：会话标识
@@ -54,6 +61,23 @@ type Control struct {
 	CompLen int64        `json:"comp_len,omitempty"`
 	Entries []IndexEntry `json:"entries,omitempty"` // list：恢复点索引
 	Blob    []byte       `json:"-"`                 // 内部：get 的文档原文
+}
+
+// TaskMsg 是服务端派发到 agent 的任务消息，以及 agent 回传的进度/结果。
+type TaskMsg struct {
+	ID         string          `json:"id"`
+	Kind       string          `json:"kind"`             // backup / restore / image-backup / image-restore
+	Source     string          `json:"source,omitempty"` // 文件备份源
+	Device     string          `json:"device,omitempty"` // 镜像备份设备 / 镜像恢复目标
+	Tag        string          `json:"tag,omitempty"`
+	Dest       string          `json:"dest,omitempty"` // 恢复目标
+	SnapshotID string          `json:"snapshot_id,omitempty"`
+	ImageID    string          `json:"image_id,omitempty"`
+	ZeroFill   bool            `json:"zero_fill,omitempty"`
+	Frac       float64         `json:"frac,omitempty"`
+	Detail     string          `json:"detail,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      string          `json:"error,omitempty"`
 }
 
 // IndexEntry 是服务端索引条目（明文元数据：只有标识与统计，无路径/内容）。

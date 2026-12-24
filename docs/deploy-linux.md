@@ -8,22 +8,29 @@
 
 ```
 ┌────────────────────────── 备份服务端（一体机） ──────────────────────────┐
-│  sysos_backup web serve <仓库目录>                                      │
-│    · 内容寻址仓库（/var/lib/sysos-backup）                              │
-│    · Web 控制台（默认 127.0.0.1:8080）                                  │
-│    · 调度循环（控制台配置的定时策略）                                    │
-│    · 接收客户端 agent 的备份/恢复请求（mTLS）                            │
+│  sysos_backup web serve <仓库目录>       Web 控制台 + 调度（:8080）      │
+│  sysos_backup server run <服务目录>      mTLS 接入 + 任务编排 + 管理 API │
+│    · 内容寻址存储（服务端只见 agent 上传的密文与索引）                    │
+│    · 任务派发：对任意主机下发 文件备份/恢复、镜像备份/恢复                 │
 └────────────────────────────────────────────────────────────────────────┘
-        ▲ mTLS（客户端证书，CN=主机标识）
-        │ remote-backup / remote-restore / remote-images
+        ▲ mTLS（每机一张客户端证书，CN=主机标识）
+        │ 常驻 agent：接收派发任务、回传进度/结果；块级幂等重传
 ┌───────┴────────┐ ┌──────────────┐ ┌──────────────┐
-│ 客户端 Linux A │ │ 客户端 Linux B │ │ 客户端 Linux C │   ← systemd timer 定时跑
+│ 被备份主机 A    │ │ 被备份主机 B   │ │ 被备份主机 C   │  ← agentd 守护
 └────────────────┘ └──────────────┘ └──────────────┘
 ```
 
-- **服务端**：存放仓库与控制台；可以就在你要部署的这台 Linux 服务器上。
-- **客户端**：被备份的机器；装同一个二进制，用 systemd timer 定时执行
-  `remote-backup`。块级幂等使失败重传安全。
+- **服务端**：存放数据与控制台；可以就在你要部署的这台 Linux 服务器上。
+- **被备份主机**：装同一个二进制，跑常驻 agent（`agent run`），由服务端
+  派发任务——包括**异机恢复**（A 机备份、B 机恢复）。块级幂等使失败重传安全。
+- 也可以不用守护模式：客户端用 systemd timer 定时自跑 `remote-backup`
+  （见 §5 模式二）。
+
+**目录约定**：`web serve` 的仓库目录与 `server run` 的服务目录**必须分开**
+（两者都在 `data/` 下存块，但编码不同：前者是本地引擎的压缩加密块，
+后者是 agent 上传的不透明密文）。建议 `/var/lib/sysos-backup`（控制台仓库）
+与 `/var/lib/sysos-backup-server`（mTLS 服务）。控制台与 mTLS 服务的
+一体化是后续里程碑。
 
 ## 2. 系统要求
 
@@ -77,24 +84,77 @@ server {
 }
 ```
 
-## 5. 客户端 Linux 服务器接入
+## 5. 被备份主机接入
 
-1. 服务端签发客户端证书（在服务端机器上）：
+### 5.1 两种模式
+
+| | 模式一：常驻 agent（推荐） | 模式二：定时自跑 |
+|---|---|---|
+| 进程 | `agent run` 守护（systemd `Restart=always`） | systemd timer 拉起 `remote-backup` |
+| 任务来源 | **服务端派发**（文件/镜像 备份与恢复，含异机恢复） | 客户端本地配置（只有备份） |
+| 适用 | 集中管理、按需恢复、异机恢复 | 简单定时备份、无需常驻连接 |
+
+### 5.2 公共步骤：证书与密钥
+
+1. 服务端签发客户端证书（在服务端机器上，`<服务目录>` 是 `server run` 的目录）：
    ```bash
-   sysos_backup server add-host /var/lib/sysos-backup web-node-01 --out /etc/sysos-backup-node01
-   sysos_backup server keygen /var/lib/sysos-backup        # 团队仓库密钥（一次性，离线保管）
+   sysos_backup server add-host /var/lib/sysos-backup-server web-node-01 --out /etc/sysos-backup-node01
+   sysos_backup server keygen /var/lib/sysos-backup-server   # 团队仓库密钥（一次性，离线保管）
    ```
-2. 把 `agent-cert.pem / agent-key.pem / server-ca.pem / team.key` 分发到客户端
+2. 把 `agent-cert.pem / agent-key.pem / server-ca.pem / team.key` 分发到被备份主机
    `/etc/sysos-backup/`（0600，仅 root 可读）。
-3. 客户端安装二进制 + [sysos-backup-agent.service](../deploy/systemd/sysos-backup-agent.service)
-   与 [sysos-backup-agent.timer](../deploy/systemd/sysos-backup-agent.timer)：
-   ```bash
-   sudo systemctl enable --now sysos-backup-agent.timer
-   systemctl list-timers sysos-backup-agent.timer
-   ```
-   单元里的主机名（`%h`）须与证书 CN 一致；备份源与频率按需修改。
-4. 验证：客户端手动跑一次 `sysos_backup remote-backup ...`，服务端控制台
-   "任务/快照/主机" 页应出现记录。
+
+### 5.3 模式一：常驻 agent
+
+```bash
+# 服务端：mTLS 接入 + 任务编排 + 管理 API（独立于 web serve 的仓库目录）
+sysos_backup server run /var/lib/sysos-backup-server --addr :8443 --admin-addr 127.0.0.1:8081
+
+# 被备份主机：守护进程（单元里的主机名 %h 须与证书 CN 一致）
+sudo cp deploy/systemd/sysos-backup-agentd.service /etc/systemd/system/
+sudo systemctl enable --now sysos-backup-agentd
+```
+
+**派发任务**（管理 API，令牌在服务端 `<服务目录>/admin-token`，0600）：
+
+```bash
+TOKEN=$(cat /var/lib/sysos-backup-server/admin-token)
+API=http://127.0.0.1:8081
+
+# 在线 agent
+curl -s -H "Authorization: Bearer $TOKEN" $API/agents
+
+# 对 web-node-01 做文件备份
+curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/tasks \
+  -d '{"kind":"backup","host":"web-node-01","source":"/home","tag":"manual"}'
+
+# 把某恢复点恢复到另一台主机（异机恢复）
+curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/tasks \
+  -d '{"kind":"restore","host":"web-node-02","snapshot_id":"<快照ID>","dest":"/mnt/restore"}'
+
+# 整机镜像：备份到镜像 / 从镜像恢复（zero_fill 可选清零未存储区域）
+curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/tasks \
+  -d '{"kind":"image-backup","host":"web-node-01","device":"/dev/sda","tag":"weekly"}'
+curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/tasks \
+  -d '{"kind":"image-restore","host":"web-node-02","image_id":"<镜像ID>","dest":"/dev/sdb"}'
+
+# 任务进度/结果
+curl -s -H "Authorization: Bearer $TOKEN" $API/tasks/<任务ID>
+```
+
+任务记录在内存中（进程重启后历史不保留；备份产物本身在存储中不受影响）。
+控制台的任务/主机页集成是后续里程碑，当前以管理 API 为准。
+
+### 5.4 模式二：定时自跑
+
+```bash
+sudo cp deploy/systemd/sysos-backup-agent.{service,timer} /etc/systemd/system/
+sudo systemctl enable --now sysos-backup-agent.timer
+systemctl list-timers sysos-backup-agent.timer
+```
+
+单元里的备份源与频率按需修改。验证：客户端手动跑一次
+`sysos_backup remote-backup ...`，服务端索引应出现记录。
 
 ## 6. 整机镜像备份注意事项
 
@@ -132,5 +192,7 @@ sysos_backup backup /var/backups/sysos-backup-self /etc/sysos-backup --tag self-
 | 服务起不来 | `journalctl -u sysos-backup-server`；端口占用 `ss -ltnp` |
 | 控制台打不开 | 确认监听地址与防火墙/反代；`curl http://127.0.0.1:8080/api/health` |
 | 客户端连不上 | 证书 CN 与 `--host-id` 是否一致；CA 是否分发正确；时间偏差 |
+| agent 反复重连 | `journalctl -u sysos-backup-agentd`；证书是否过期；网络/防火墙 8443 |
+| 派发任务失败 | `GET /agents` 确认主机在线；任务记录里的 error 字段 |
 | 镜像备份失败 | 裸设备读权限；分区表是否可解析（控制台镜像详情看注记） |
 | 口令/密钥丢失 | **不可恢复**——这就是为什么要离线保存两份 |

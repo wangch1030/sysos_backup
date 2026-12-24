@@ -1,0 +1,30 @@
+# sysos_backup 客户端常驻 agent 守护单元：连接服务端、接收派发任务
+# （文件备份/恢复、整机镜像备份/恢复），断线自动重连（进程内 + systemd 双保险）。
+# 凭据放在 /etc/sysos-backup/（0600）。%h 展开为主机名，须与证书 CN 一致。
+# 与 timer 模式（sysos-backup-agent.timer）二选一：守护模式由服务端编排任务。
+[Unit]
+Description=sysos_backup resident agent (server-dispatched tasks)
+Documentation=file:/usr/share/doc/sysos-backup/deploy-linux.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 文件备份需要读备份源；整机镜像备份需要读裸设备（/dev/sd*、/dev/nvme*），
+# 确需时取消下方 DeviceAllow 注释（或以 root 运行并自行评估权限）。
+User=root
+ExecStart=/usr/local/bin/sysos_backup agent run backup.example.com:8443 \
+    --host-id %h \
+    --ca /etc/sysos-backup/server-ca.pem \
+    --cert /etc/sysos-backup/agent-cert.pem \
+    --agent-key /etc/sysos-backup/agent-key.pem \
+    --repo-key /etc/sysos-backup/team.key \
+    --retry 5s
+Restart=always
+RestartSec=5
+
+#DeviceAllow=/dev/sd[a-z] rw
+#DeviceAllow=/dev/nvme[0-9]n[0-9] rw
+
+[Install]
+WantedBy=multi-user.target

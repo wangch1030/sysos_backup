@@ -34,6 +34,7 @@ import (
 	"sysos_backup/backup"
 	"sysos_backup/image"
 	"sysos_backup/internal/agentclient"
+	"sysos_backup/internal/agentd"
 	"sysos_backup/internal/server"
 	"sysos_backup/internal/version"
 	"sysos_backup/internal/webserver"
@@ -69,6 +70,8 @@ func main() {
 		err = cmdKeyExport(os.Args[2:])
 	case "server":
 		err = cmdServer(os.Args[2:])
+	case "agent":
+		err = cmdAgent(os.Args[2:])
 	case "remote-backup":
 		err = cmdRemoteBackup(os.Args[2:])
 	case "remote-restore":
@@ -107,7 +110,9 @@ func usage() {
 
 server/agent（多机集中备份）:
   sysos_backup server run <服务目录> [--addr :8443] [--allow h1,h2]  启动备份服务端（首启自动生成 CA/证书）
+                        [--admin-addr 127.0.0.1:8081]                启用管理 API（agent 列表/任务派发）
   sysos_backup server add-host <服务目录> <主机ID> [--out 目录]      为主机签发 agent 证书（在服务端机器上执行）
+  sysos_backup agent run <地址> [凭据参数] [--retry 5s]              常驻 agent：接收服务端派发的任务（断线自动重连）
   sysos_backup remote-backup <地址> <备份源> [凭据参数]              远程备份（增量，块在本地压缩加密后上传）
   sysos_backup remote-restore <地址> <快照ID> <目标目录> [凭据参数]  远程恢复
   sysos_backup remote-images <地址> [主机] [备份源] [凭据参数]       列出远程恢复点
@@ -587,38 +592,35 @@ func addRemoteFlags(fs *flag.FlagSet, r *remoteFlags) {
 }
 
 // dialAgent 按凭据拨号到服务端，返回客户端、主机标识与仓库密钥。
-func (r *remoteFlags) dialAgent() (*agentclient.Client, string, []byte, error) {
+// loadAgentCreds 读取凭据并解析主机标识（不拨号）。
+// hostID 缺省取 agent 证书 CN（与签发时一致，避免手滑），再次退化为系统主机名。
+func loadAgentCreds(r *remoteFlags) (hostID string, certPEM, keyPEM, caPEM, key []byte, err error) {
 	if r.caFile == nil || r.certFile == nil || r.keyFile == nil || r.repoKey == nil {
-		return nil, "", nil, fmt.Errorf("远程命令需要 --ca/--cert/--agent-key/--repo-key")
+		return "", nil, nil, nil, nil, fmt.Errorf("远程命令需要 --ca/--cert/--agent-key/--repo-key")
 	}
-	caPEM, err := os.ReadFile(*r.caFile)
-	if err != nil {
-		return nil, "", nil, err
+	if caPEM, err = os.ReadFile(*r.caFile); err != nil {
+		return
 	}
-	certPEM, err := os.ReadFile(*r.certFile)
-	if err != nil {
-		return nil, "", nil, err
+	if certPEM, err = os.ReadFile(*r.certFile); err != nil {
+		return
 	}
-	keyPEM, err := os.ReadFile(*r.keyFile)
-	if err != nil {
-		return nil, "", nil, err
+	if keyPEM, err = os.ReadFile(*r.keyFile); err != nil {
+		return
 	}
 	keyHex, err := os.ReadFile(*r.repoKey)
 	if err != nil {
-		return nil, "", nil, err
+		return
 	}
-	key, err := hex.DecodeString(strings.TrimSpace(string(keyHex)))
+	key, err = hex.DecodeString(strings.TrimSpace(string(keyHex)))
 	if err != nil || len(key) != storage.KeyLen {
-		return nil, "", nil, fmt.Errorf("仓库密钥须为 %d 字节 hex（sysos_backup key-export 的输出）", storage.KeyLen)
+		return "", nil, nil, nil, nil, fmt.Errorf("仓库密钥须为 %d 字节 hex（sysos_backup key-export 的输出）", storage.KeyLen)
 	}
-	hostID := ""
 	if r.hostID != nil {
 		hostID = *r.hostID
 	}
 	if hostID == "" {
-		// 缺省从本机 agent 证书的 CN 取主机标识（与签发时一致，避免手滑）
 		if block, _ := pem.Decode(certPEM); block != nil {
-			if cert, err := x509.ParseCertificate(block.Bytes); err == nil && cert.Subject.CommonName != "" {
+			if cert, perr := x509.ParseCertificate(block.Bytes); perr == nil && cert.Subject.CommonName != "" {
 				hostID = cert.Subject.CommonName
 			}
 		}
@@ -626,11 +628,69 @@ func (r *remoteFlags) dialAgent() (*agentclient.Client, string, []byte, error) {
 	if hostID == "" {
 		hostID, _ = os.Hostname()
 	}
+	return hostID, certPEM, keyPEM, caPEM, key, nil
+}
+
+func (r *remoteFlags) dialAgent() (*agentclient.Client, string, []byte, error) {
+	hostID, certPEM, keyPEM, caPEM, key, err := loadAgentCreds(r)
+	if err != nil {
+		return nil, "", nil, err
+	}
 	c, err := agentclient.Dial(r.addr, hostID, certPEM, keyPEM, caPEM)
 	if err != nil {
 		return nil, "", nil, err
 	}
 	return c, hostID, key, nil
+}
+
+// cmdAgent 常驻 agent 守护进程：连接服务端、接收派发任务、执行并回传。
+// 断线自动重连（systemd 重启策略之外的第一道保险）。
+func cmdAgent(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: sysos_backup agent run <地址> [凭据参数] [--retry 5s]")
+	}
+	switch args[0] {
+	case "run":
+		fs := flag.NewFlagSet("agent run", flag.ExitOnError)
+		r := &remoteFlags{}
+		addRemoteFlags(fs, r)
+		addr := fs.String("addr", "", "服务端地址 host:port（缺省取第一个位置参数）")
+		retry := fs.Duration("retry", 5*time.Second, "断线重连间隔")
+		if err := parseCmdLine(fs, args[1:]); err != nil {
+			return err
+		}
+		positional := fs.Args()
+		if *addr == "" && len(positional) >= 1 {
+			*addr = positional[0]
+			positional = positional[1:]
+		}
+		if *addr == "" {
+			return fmt.Errorf("用法: sysos_backup agent run <地址> [--host-id H --ca F --cert F --agent-key F --repo-key F]")
+		}
+		r.addr = *addr
+		hostID, certPEM, keyPEM, caPEM, key, err := loadAgentCreds(r)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("agent 启动: 主机=%s 服务端=%s\n", hostID, *addr)
+		for {
+			c, derr := agentclient.DialAgent(*addr, hostID, certPEM, keyPEM, caPEM)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "连接服务端失败: %v（%s 后重试）\n", derr, *retry)
+				time.Sleep(*retry)
+				continue
+			}
+			rerr := agentd.Run(c, hostID, key)
+			c.Close()
+			if rerr == nil {
+				return nil
+			}
+			fmt.Fprintf(os.Stderr, "agent 连接中断: %v（%s 后重连）\n", rerr, *retry)
+			time.Sleep(*retry)
+		}
+	default:
+		return fmt.Errorf("用法: sysos_backup agent run <地址> [凭据参数]")
+	}
 }
 
 func cmdServer(args []string) error {
@@ -643,6 +703,7 @@ func cmdServer(args []string) error {
 		addr := fs.String("addr", ":8443", "监听地址")
 		allow := fs.String("allow", "", "允许接入的主机 ID（逗号分隔；缺省不限制）")
 		dir := fs.String("dir", "", "服务目录（缺省取位置参数）")
+		adminAddr := fs.String("admin-addr", "", "管理 API 监听地址（如 127.0.0.1:8081；空=不启动）")
 		if err := parseCmdLine(fs, args[1:]); err != nil {
 			return err
 		}
@@ -659,7 +720,7 @@ func cmdServer(args []string) error {
 				hosts = append(hosts, strings.TrimSpace(h))
 			}
 		}
-		srv, err := server.New(server.Config{Dir: target, AllowedHosts: hosts})
+		srv, err := server.New(server.Config{Dir: target, AllowedHosts: hosts, AdminAddr: *adminAddr})
 		if err != nil {
 			return err
 		}
