@@ -30,6 +30,7 @@ import (
 	"sysos_backup/image"
 	"sysos_backup/internal/server"
 	"sysos_backup/internal/version"
+	"sysos_backup/internal/wire"
 	"sysos_backup/storage"
 )
 
@@ -119,6 +120,14 @@ type Schedule struct {
 	Name   string `json:"name"`
 	Source string `json:"source"`
 	Tag    string `json:"tag,omitempty"`
+	// Type 是策略类型：""/"file" = 文件备份，"image" = 整机镜像备份。
+	Type string `json:"type,omitempty"`
+	// Device 是整机镜像备份的磁盘/镜像文件（Type=image 时必填）。
+	Device string `json:"device,omitempty"`
+	// Mode 是文件备份模式：full / incremental（缺省）/ differential。
+	Mode string `json:"mode,omitempty"`
+	// Host 是执行主机：空 = 本机；非空 = 派发到该在线 agent（整机/文件均支持）。
+	Host string `json:"host,omitempty"`
 	// 二选一：IntervalSec（周期）或 DailyAt（每日 HH:MM，本地时区）
 	IntervalSec int    `json:"interval_sec,omitempty"`
 	DailyAt     string `json:"daily_at,omitempty"`
@@ -207,6 +216,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/verifies", s.authed(s.handleCreateVerify))
 	mux.HandleFunc("POST /api/image-backups", s.authed(s.handleCreateImageBackup))
 	mux.HandleFunc("POST /api/image-restores", s.authed(s.handleCreateImageRestore))
+	mux.HandleFunc("POST /api/image-verifies", s.authed(s.handleCreateImageVerify))
 	mux.HandleFunc("GET /api/info", s.authed(s.handleInfo))
 	mux.HandleFunc("GET /api/schedules", s.authed(s.handleSchedules))
 	mux.HandleFunc("POST /api/schedules", s.authed(s.handleCreateSchedule))
@@ -658,6 +668,43 @@ func (s *Server) handleCreateImageBackup(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": id})
 }
 
+// handleCreateImageVerify 校验镜像完整性（本地仓库）：
+// image_id 为空时校验全部镜像。逐块读取 + 重算 SHA-256。
+func (s *Server) handleCreateImageVerify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ImageID string `json:"image_id"`
+	}
+	_ = readJSON(r, &req) // 允许空 body（校验全部镜像）
+	target := req.ImageID
+	if target == "" {
+		target = "全部镜像"
+	}
+	id := s.startTask("image-verify", target, "", func(t *Task) {
+		t.setProgress(-1, "校验中（逐块读取 + 重算指纹）…")
+		var results []*image.VerifyResult
+		var err error
+		if req.ImageID != "" {
+			var res *image.VerifyResult
+			res, err = image.Verify(s.repo, req.ImageID, nil)
+			results = []*image.VerifyResult{res}
+		} else {
+			results, err = image.VerifyAll(s.repo, nil)
+		}
+		if err != nil {
+			t.fail(err)
+			return
+		}
+		bad := 0
+		for _, res := range results {
+			if !res.OK() {
+				bad++
+			}
+		}
+		t.finish(map[string]any{"images": len(results), "bad": bad, "results": results})
+	})
+	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": id})
+}
+
 func (s *Server) handleCreateImageRestore(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ImageID  string `json:"image_id"`
@@ -816,20 +863,52 @@ func (s *Server) runDueSchedules(now time.Time) {
 			continue
 		}
 		sc.LastRun = now.UnixNano()
-		source, tag := sc.Source, sc.Tag
+		kind, source, tag := "backup", sc.Source, sc.Tag
+		device, mode, host := sc.Device, sc.Mode, sc.Host
+		if sc.Type == "image" {
+			kind = "image-backup"
+		}
 		sc.mu.Unlock()
-		s.startTask("backup", source, tag, func(t *Task) {
-			opts := backup.Options{Progress: func(p backup.Progress) {
-				t.setProgress(-1, fmt.Sprintf("已扫描 %d 个文件，读取 %s", p.FilesScanned, human(p.BytesScanned)))
+		s.runSchedule(kind, source, device, tag, mode, host)
+	}
+}
+
+// runSchedule 执行一条到期策略：本机文件备份 / 本机镜像备份 / 派发到 agent。
+func (s *Server) runSchedule(kind, source, device, tag, mode, host string) {
+	if host != "" {
+		params := wire.TaskMsg{Kind: kind, Source: source, Device: device, Tag: tag, Mode: mode}
+		target := host + ": " + source + device
+		if _, _, err := s.dispatchToAgent(kind, host, params, target, tag); err != nil {
+			// 派发失败（agent 离线等）：记告警，下个周期自动重试。
+			s.addAlert(kind, target, err)
+		}
+		return
+	}
+	if kind == "image-backup" {
+		s.startTask(kind, device, tag, func(t *Task) {
+			opts := image.Options{Progress: func(p image.Progress) {
+				t.setProgress(-1, fmt.Sprintf("已读取 %s，新写入 %s，跳过空隙 %s", human(p.BytesRead), human(p.BytesUploaded), human(p.SkippedGapBytes)))
 			}}
-			snap, err := backup.BackupWith(s.repo, source, tag, opts)
+			meta, err := image.Backup(s.repo, device, tag, opts)
 			if err != nil {
 				t.fail(err)
 				return
 			}
-			t.finish(map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats})
+			t.finish(map[string]any{"image_id": meta.ID, "stats": meta.Stats})
 		})
+		return
 	}
+	s.startTask(kind, source, tag, func(t *Task) {
+		opts := backup.Options{Mode: mode, Progress: func(p backup.Progress) {
+			t.setProgress(-1, fmt.Sprintf("已扫描 %d 个文件，读取 %s", p.FilesScanned, human(p.BytesScanned)))
+		}}
+		snap, err := backup.BackupWith(s.repo, source, tag, opts)
+		if err != nil {
+			t.fail(err)
+			return
+		}
+		t.finish(map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats})
+	})
 }
 
 func parseHHMM(s string) (int, int, bool) {
@@ -856,6 +935,10 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		Name        string `json:"name"`
 		Source      string `json:"source"`
 		Tag         string `json:"tag"`
+		Type        string `json:"type"`   // ""/"file" 文件备份；"image" 整机镜像
+		Device      string `json:"device"` // Type=image 时必填
+		Mode        string `json:"mode"`   // 文件备份模式
+		Host        string `json:"host"`   // 执行主机（空=本机）
 		IntervalSec int    `json:"interval_sec"`
 		DailyAt     string `json:"daily_at"`
 	}
@@ -863,8 +946,37 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if req.Name == "" || req.Source == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要 name 与 source"})
+	if req.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要 name"})
+		return
+	}
+	kind := req.Type
+	if kind == "" {
+		kind = "file"
+	}
+	switch kind {
+	case "file":
+		if req.Source == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "文件备份需要 source"})
+			return
+		}
+	case "image":
+		if req.Device == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "整机镜像备份需要 device"})
+			return
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "type 仅支持 file/image"})
+		return
+	}
+	switch req.Mode {
+	case "", "full", "incremental", "differential":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "mode 仅支持 full/incremental/differential"})
+		return
+	}
+	if req.Host != "" && !s.agentReady() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "agent 编排未启用，不能派发到主机"})
 		return
 	}
 	if req.IntervalSec <= 0 && req.DailyAt == "" {
@@ -879,7 +991,8 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	s.schedMu.Lock()
 	sc := &Schedule{ID: fmt.Sprintf("sch-%d", len(s.scheds)+1), Name: req.Name, Source: req.Source,
-		Tag: req.Tag, IntervalSec: req.IntervalSec, DailyAt: req.DailyAt, Enabled: true}
+		Tag: req.Tag, Type: kind, Device: req.Device, Mode: req.Mode, Host: req.Host,
+		IntervalSec: req.IntervalSec, DailyAt: req.DailyAt, Enabled: true}
 	s.scheds = append(s.scheds, sc)
 	s.persistSchedulesLocked()
 	s.schedMu.Unlock()

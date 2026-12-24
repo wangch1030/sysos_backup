@@ -45,6 +45,7 @@ go build -o sysos_backup ./cmd/sysos_backup
 # 整机镜像备份（块级，跳过未分区空隙与零块）
 ./sysos_backup image-backup /path/to/repo /dev/sda -tag weekly -pass-file ./passphrase.txt   # Windows: \\.\PhysicalDrive1
 ./sysos_backup images /path/to/repo -pass-file ./passphrase.txt
+./sysos_backup image-verify /path/to/repo [镜像ID] -pass-file ./passphrase.txt               # 逐块校验镜像完整性
 ./sysos_backup image-restore /path/to/repo <镜像ID> /dev/sda -pass-file ./passphrase.txt
 
 ./sysos_backup verify /path/to/repo -pass-file ./passphrase.txt
@@ -71,7 +72,8 @@ go test ./...
 ```
 
 存储格式、分块参数与安全设计的详细说明见 [docs/design.md](docs/design.md)；
-每个机制"为什么这样做、代价与边界"的完整推导见 [docs/principles.md](docs/principles.md)（原理详解）。
+每个机制"为什么这样做、代价与边界"的完整推导见 [docs/principles.md](docs/principles.md)（原理详解）；
+数据怎么拿回来（文件/整机/异机/裸机还原与引导修复）见 [docs/recovery.md](docs/recovery.md)（恢复指南）。
 
 ## Roadmap
 
@@ -83,10 +85,14 @@ go test ./...
 - [ ] 裸机恢复介质（WinPE / Linux ISO）与引导修复
 - [x] server / agent 拆分（mTLS + 帧协议，E2E 加密，服务端只存密文与索引）
 - [x] 服务端任务编排：常驻 agent 守护进程、任务派发、异机恢复、管理 API
-- [x] 定时策略与调度、告警通知
-- [x] Web 控制台（总览/快照/镜像/任务/调度/主机）
+- [x] 备份模式：完全 / 增量 / 累计增量（differential）
+- [x] 定时策略与调度、告警通知（文件与整机镜像，可派发到主机）
+- [x] Web 控制台（总览/快照/镜像/任务/调度/主机 + agent 接入下载）
+- [x] 镜像完整性校验（CLI image-verify + 控制台）
+- [x] 恢复指南：四种恢复场景 + 裸机还原与引导修复（docs/recovery.md）
+- [ ] 恢复介质 ISO（定制 WinPE / Linux，内置工具一键还原）
 - [ ] pack 打包 + 垃圾回收 + 快照删除
-- [ ] 不可变存储（append-only）与恢复验证
+- [ ] 不可变存储（append-only）
 
 欢迎通过 issue 讨论与贡献，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

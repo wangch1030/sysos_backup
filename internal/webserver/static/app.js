@@ -166,7 +166,7 @@ function alertTable(list) {
 
 /* ---------- 任务 ---------- */
 function kindName(k) {
-  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复" }[k] || k;
+  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复", "image-verify": "镜像校验" }[k] || k;
 }
 function statusName(s) { return { running: "运行中", done: "完成", error: "失败" }[s] || s; }
 function progressCell(t) {
@@ -307,10 +307,17 @@ async function renderImages(el) {
   const rows = images.map((m) => `<tr data-img="${esc(m.id)}"><td class="mono">${esc(m.id)}${m.__remote ? ` <span class="badge plain">远程</span>` : ""}</td><td>${fmtTime(m.time)}</td>
     <td>${esc(m.host)}</td><td>${esc(m.tag || "")}</td><td class="num">${fmtBytes(m.disk_size)}</td>
     <td>${esc(m.layout.style)}${m.layout.full_disk_scan ? "（全盘扫描）" : ""}</td><td class="num">${fmtBytes(imageStoredBytes(m))}</td></tr>`).join("");
-  el.innerHTML = `<div class="panel"><h3>镜像 <span class="muted">${images.length} 个（含 agent 远程镜像）</span></h3>
+  el.innerHTML = `<div class="panel"><h3>镜像 <span class="muted">${images.length} 个（含 agent 远程镜像）</span>
+      <button id="btn-verify-all-img">校验全部镜像</button></h3>
     ${images.length ? wrap(`<table><thead><tr><th>镜像ID</th><th>时间</th><th>主机</th><th>标签</th><th class="num">磁盘</th><th>布局</th><th class="num">有效数据</th></tr></thead><tbody>${rows}</tbody></table>`)
       : `<div class="empty">${ICON_EMPTY}<p>暂无镜像。点击右上角"镜像备份"，选择磁盘或镜像文件开始。</p></div>`}</div>`;
   document.querySelectorAll("tr[data-img]").forEach((tr) => { tr.onclick = () => showImage(tr.dataset.img); });
+  $("#btn-verify-all-img").onclick = async () => {
+    try {
+      await api("/api/image-verifies", { method: "POST", body: JSON.stringify({}) });
+      toast("镜像校验任务已创建"); setView("tasks");
+    } catch (e) { toast(e.message, true); }
+  };
 }
 function imageStoredBytes(m) {
   let n = 0;
@@ -331,8 +338,15 @@ async function showImage(id) {
       <b>块</b><span>新增 ${fmtNum(st.chunks_new)} / 复用 ${fmtNum(st.chunks_reused)}，落盘 ${fmtBytes(st.bytes_stored)}</span></div>
       ${notes ? `<h4>注记</h4><ul>${notes}</ul>` : ""}
       <h4>分区</h4>${wrap(`<table><thead><tr><th>#</th><th>范围</th><th>类型</th><th>名称</th><th>采集器</th></tr></thead><tbody>${parts || `<tr><td colspan="5" class="muted">无分区表（全盘扫描）</td></tr>`}</tbody></table>`)}`,
-      `<button class="primary" id="m-img-restore">恢复此镜像…</button>`);
+      `${remote ? "" : `<button id="m-img-verify">校验完整性</button>`}<button class="primary" id="m-img-restore">恢复此镜像…</button>`);
     $("#m-img-restore").onclick = () => imageRestoreDialog(m.id, !!remote);
+    const vBtn = $("#m-img-verify");
+    if (vBtn) vBtn.onclick = async () => {
+      try {
+        await api("/api/image-verifies", { method: "POST", body: JSON.stringify({ image_id: m.id }) });
+        closeModal(); toast("镜像校验任务已创建"); setView("tasks");
+      } catch (e) { toast(e.message, true); }
+    };
   } catch (e) { toast(e.message, true); }
 }
 async function imageRestoreDialog(id, remote) {
@@ -374,8 +388,13 @@ async function renderSchedules(el) {
   const schedules = (await api("/api/schedules")).schedules || [];
   const rows = schedules.map((sc) => {
     const when = sc.interval_sec ? `每 ${sc.interval_sec >= 3600 ? (sc.interval_sec / 3600) + " 小时" : (sc.interval_sec / 60) + " 分钟"}` : `每日 ${sc.daily_at}`;
+    const isImg = sc.type === "image";
     return `<tr>
-      <td>${esc(sc.name)}</td><td class="wrap">${esc(sc.source)}</td><td>${esc(sc.tag || "")}</td>
+      <td>${esc(sc.name)}</td>
+      <td><span class="badge ${isImg ? "" : "plain"}">${isImg ? "整机镜像" : "文件"}</span></td>
+      <td class="wrap">${esc(isImg ? sc.device : sc.source)}</td>
+      <td>${isImg ? "—" : modeBadge(sc.mode)}</td>
+      <td>${sc.host ? esc(sc.host) : "本机"}</td>
       <td>${esc(when)}</td>
       <td><span class="badge ${sc.enabled ? "done" : "plain"}">${sc.enabled ? "启用" : "停用"}</span></td>
       <td>${fmtTime(sc.last_run)}</td>
@@ -384,8 +403,8 @@ async function renderSchedules(el) {
   }).join("");
   el.innerHTML = `<div class="panel"><h3>定时备份策略 <span class="muted">${schedules.length} 条</span>
       <button class="primary" id="btn-new-sched">＋ 新建策略</button></h3>
-    ${schedules.length ? wrap(`<table><thead><tr><th>名称</th><th>备份源</th><th>标签</th><th>周期</th><th>状态</th><th>上次执行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`)
-      : `<div class="empty">${ICON_EMPTY}<p>暂无策略。点击"新建策略"让备份自动跑起来。</p></div>`}</div>`;
+    ${schedules.length ? wrap(`<table><thead><tr><th>名称</th><th>类型</th><th>目标</th><th>模式</th><th>执行主机</th><th>周期</th><th>状态</th><th>上次执行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`)
+      : `<div class="empty">${ICON_EMPTY}<p>暂无策略。点击"新建策略"让文件备份或整机镜像备份自动跑起来。</p></div>`}</div>`;
   $("#btn-new-sched").onclick = newSchedDialog;
   document.querySelectorAll("[data-toggle]").forEach((b) => {
     b.onclick = async () => {
@@ -406,24 +425,56 @@ async function renderSchedules(el) {
     };
   });
 }
-function newSchedDialog() {
+async function newSchedDialog() {
+  const hosts = await hostOptions(true);
   openModal("新建定时策略", `
-    <label class="field"><span>名称</span><input id="m-name" placeholder="例如 每日增量"></label>
-    <label class="field"><span>备份源目录</span><input id="m-src" placeholder="例如 /home/user/data"></label>
+    <label class="field"><span>名称</span><input id="m-name" placeholder="例如 每日增量 / 每周整机"></label>
+    <label class="field"><span>策略类型</span>
+      <select id="m-stype"><option value="file">文件备份</option><option value="image">整机镜像备份</option></select></label>
+    <div id="m-file-fields">
+      <label class="field"><span>备份源目录</span><input id="m-src" placeholder="例如 /home/user/data"></label>
+      <label class="field"><span>备份模式</span><select id="m-smode">
+        <option value="incremental">增量（相对上一个快照，默认）</option>
+        <option value="full">完全（读取全部，块仍去重）</option>
+        <option value="differential">累计增量（相对最近完全备份）</option>
+      </select></label>
+    </div>
+    <div id="m-image-fields" class="hidden">
+      <label class="field"><span>磁盘 / 镜像文件</span><input id="m-sdev" placeholder="例如 /dev/sda 或 \\DiskImage.img"></label>
+      <p class="muted">运行中的系统做镜像属崩溃一致性，建议配合快照或停机窗口。</p>
+    </div>
+    <label class="field"><span>执行主机</span><select id="m-shost">${hosts}</select></label>
     <label class="field"><span>标签（可选）</span><input id="m-tag"></label>
     <label class="field"><span>触发方式</span>
-      <select id="m-mode"><option value="interval">固定间隔</option><option value="daily">每日定点</option></select></label>
+      <select id="m-trig"><option value="interval">固定间隔</option><option value="daily">每日定点</option></select></label>
     <div id="m-interval"><label class="field"><span>间隔（分钟）</span><input id="m-min" type="number" value="60" min="1"></label></div>
     <div id="m-daily" class="hidden"><label class="field"><span>时间（HH:MM，本地时区）</span><input id="m-time" placeholder="02:30"></label></div>`,
     `<button id="m-go" class="primary">创建</button>`);
-  $("#m-mode").onchange = () => {
-    $("#m-interval").classList.toggle("hidden", $("#m-mode").value !== "interval");
-    $("#m-daily").classList.toggle("hidden", $("#m-mode").value !== "daily");
+  const syncType = () => {
+    const isImg = $("#m-stype").value === "image";
+    $("#m-file-fields").classList.toggle("hidden", isImg);
+    $("#m-image-fields").classList.toggle("hidden", !isImg);
+  };
+  $("#m-stype").onchange = syncType;
+  syncType();
+  $("#m-trig").onchange = () => {
+    $("#m-interval").classList.toggle("hidden", $("#m-trig").value !== "interval");
+    $("#m-daily").classList.toggle("hidden", $("#m-trig").value !== "daily");
   };
   $("#m-go").onclick = async () => {
-    const body = { name: $("#m-name").value.trim(), source: $("#m-src").value.trim(), tag: $("#m-tag").value.trim() };
-    if (!body.name || !body.source) { toast("请填写名称与备份源", true); return; }
-    if ($("#m-mode").value === "interval") body.interval_sec = (parseInt($("#m-min").value, 10) || 0) * 60;
+    const body = { name: $("#m-name").value.trim(), type: $("#m-stype").value, tag: $("#m-tag").value.trim() };
+    if (!body.name) { toast("请填写名称", true); return; }
+    if (body.type === "image") {
+      body.device = $("#m-sdev").value.trim();
+      if (!body.device) { toast("请填写磁盘/镜像文件", true); return; }
+    } else {
+      body.source = $("#m-src").value.trim();
+      body.mode = $("#m-smode").value;
+      if (!body.source) { toast("请填写备份源", true); return; }
+    }
+    const host = $("#m-shost").value;
+    if (host) body.host = host;
+    if ($("#m-trig").value === "interval") body.interval_sec = (parseInt($("#m-min").value, 10) || 0) * 60;
     else body.daily_at = $("#m-time").value.trim();
     try {
       await api("/api/schedules", { method: "POST", body: JSON.stringify(body) });

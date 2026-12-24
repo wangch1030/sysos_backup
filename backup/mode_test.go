@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestBackupModes 验证三种备份模式的基线语义与模式记录：
@@ -60,9 +59,7 @@ func TestBackupModes(t *testing.T) {
 	}
 
 	// ⑤ incremental 相对上一个快照（s4）：无变化 → 零读取。
-	// 快照 ID 是秒级时间戳，同一秒内先后顺序不定——跨秒边界再备份，
-	// 保证"最新快照"就是 s4（与 ctime_test 的跨秒手法一致）。
-	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+	// "最新快照"按创建时间判定（快照 ID 只到秒，同秒内 ID 顺序无意义）。
 	s5, err := BackupWith(repo, src, "", Options{Host: host, Mode: "incremental"})
 	if err != nil {
 		t.Fatal(err)

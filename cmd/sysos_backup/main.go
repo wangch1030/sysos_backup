@@ -63,6 +63,8 @@ func main() {
 		err = cmdImages(os.Args[2:])
 	case "image-restore":
 		err = cmdImageRestore(os.Args[2:])
+	case "image-verify":
+		err = cmdImageVerify(os.Args[2:])
 	case "verify":
 		err = cmdVerify(os.Args[2:])
 	case "stats":
@@ -77,6 +79,8 @@ func main() {
 		err = cmdRemoteBackup(os.Args[2:])
 	case "remote-restore":
 		err = cmdRemoteRestore(os.Args[2:])
+	case "remote-image-restore":
+		err = cmdRemoteImageRestore(os.Args[2:])
 	case "remote-images":
 		err = cmdRemoteImages(os.Args[2:])
 	case "web":
@@ -109,6 +113,7 @@ func usage() {
   sysos_backup image-backup <仓库目录> <磁盘|镜像文件> [-tag 标签]    镜像备份整块磁盘
   sysos_backup images <仓库目录>                                    列出全部镜像恢复点
   sysos_backup image-restore <仓库目录> <镜像ID> <磁盘|文件> [-zero-fill]  恢复镜像（默认 thin 写入）
+  sysos_backup image-verify <仓库目录> [镜像ID]                        校验镜像完整性（逐块重算 SHA-256）
 
 server/agent（多机集中备份）:
   sysos_backup server run <服务目录> [--addr :8443] [--allow h1,h2]  启动备份服务端（首启自动生成 CA/证书）
@@ -118,6 +123,7 @@ server/agent（多机集中备份）:
   sysos_backup remote-backup <地址> <备份源> [凭据参数]              远程备份（块在本地压缩加密后上传）
                           [-mode full|incremental|differential]      备份模式（缺省增量）
   sysos_backup remote-restore <地址> <快照ID> <目标目录> [凭据参数]  远程恢复
+  sysos_backup remote-image-restore <地址> <镜像ID> <磁盘|文件>      远程整机恢复（裸机还原用）
   sysos_backup remote-images <地址> [主机] [备份源] [凭据参数]       列出远程恢复点
   凭据参数：--host-id H --ca F --cert F --agent-key F --repo-key F（地址也可用 --addr 指定）
 
@@ -504,6 +510,57 @@ func cmdImageRestore(args []string) error {
 	return nil
 }
 
+// cmdImageVerify 校验镜像完整性：逐块读取并重算 SHA-256（加密仓库同时校验 GCM）。
+func cmdImageVerify(args []string) error {
+	fs := flag.NewFlagSet("image-verify", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup image-verify <仓库目录> [镜像ID]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	var results []*image.VerifyResult
+	if fs.NArg() >= 2 {
+		r, err := image.Verify(repo, fs.Arg(1), nil)
+		if err != nil {
+			return err
+		}
+		results = []*image.VerifyResult{r}
+	} else {
+		results, err = image.VerifyAll(repo, nil)
+		if err != nil {
+			return err
+		}
+	}
+	if len(results) == 0 {
+		fmt.Println("（仓库中尚无镜像）")
+		return nil
+	}
+	bad := 0
+	for _, r := range results {
+		status := "完好"
+		if !r.OK() {
+			status = fmt.Sprintf("异常（%d 块问题）", len(r.Problems))
+			bad++
+		}
+		fmt.Printf("镜像 %s：块引用 %d，校验通过 %d，%s\n", r.ImageID, r.Refs, r.Verified, status)
+		for _, p := range r.Problems {
+			fmt.Fprintf(os.Stderr, "  - %s\n", p)
+		}
+	}
+	fmt.Printf("校验完成，耗时 %s\n", time.Since(start).Round(time.Millisecond))
+	if bad > 0 {
+		return fmt.Errorf("有 %d 个镜像校验未通过", bad)
+	}
+	return nil
+}
+
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	cred := addCredFlags(fs)
@@ -858,6 +915,47 @@ func modeLabel(mode string) string {
 	default:
 		return "增量备份"
 	}
+}
+
+// cmdRemoteImageRestore 以一次性 agent 身份恢复远程镜像：
+// 裸机还原（任意启动 U 盘）等场景下，无需常驻 agent 也能把服务端镜像
+// 回写到本机磁盘。与派发到 agent 的 image-restore 任务走同一引擎。
+func cmdRemoteImageRestore(args []string) error {
+	fs := flag.NewFlagSet("remote-image-restore", flag.ExitOnError)
+	zeroFill := fs.Bool("zero-fill", false, "显式清零分区内未存储区域（默认 thin 写入）")
+	r := &remoteFlags{}
+	addRemoteFlags(fs, r)
+	addr := fs.String("addr", "", "服务端地址 host:port（缺省取第一个位置参数）")
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	positional := fs.Args()
+	if *addr == "" && len(positional) >= 1 {
+		*addr = positional[0]
+		positional = positional[1:]
+	}
+	if *addr == "" || len(positional) < 2 {
+		return fmt.Errorf("用法: sysos_backup remote-image-restore <地址> <镜像ID> <磁盘|文件> [-zero-fill] [凭据参数]")
+	}
+	r.addr = *addr
+	c, hostID, key, err := r.dialAgent()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	repo, err := agentclient.NewRemoteRepository(c, key, hostID, "")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("开始远程镜像恢复 %s -> %s（%s）\n", positional[1], positional[2], hostID)
+	start := time.Now()
+	written, err := image.Restore(repo, positional[1], positional[2], image.RestoreOptions{ZeroFill: *zeroFill})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("远程镜像恢复完成 写入 %s 到 %s，耗时 %s\n", human(written), positional[2], time.Since(start).Round(time.Millisecond))
+	fmt.Println("提示：恢复出的是磁盘字节与分区结构，引导修复见 docs/recovery.md §3.3。")
+	return nil
 }
 
 func cmdRemoteRestore(args []string) error {

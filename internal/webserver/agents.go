@@ -393,12 +393,6 @@ func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		Mode: req.Mode, Dest: req.Dest, SnapshotID: req.SnapshotID,
 		ImageID: req.ImageID, ZeroFill: req.ZeroFill,
 	}
-	at, err := s.agentServer.SubmitAgentTask(req.Kind, req.Host, params)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-
 	target := req.Host
 	switch req.Kind {
 	case "backup":
@@ -411,7 +405,23 @@ func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		target += fmt.Sprintf(": 镜像 %s → %s", req.ImageID, req.Dest)
 	}
 
-	id := s.startTask(req.Kind, target, req.Tag, func(t *Task) {
+	id, agentID, err := s.dispatchToAgent(req.Kind, req.Host, params, target, req.Tag)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": id, "agent_task_id": agentID})
+}
+
+// dispatchToAgent 派发任务到在线 agent，并桥接为控制台任务
+// （轮询 agent 任务记录，进度/结果沿用任务页）。
+// 返回（控制台任务 ID, agent 任务 ID）。调度循环与 HTTP 派发共用。
+func (s *Server) dispatchToAgent(kind, host string, params wire.TaskMsg, target, tag string) (string, string, error) {
+	at, err := s.agentServer.SubmitAgentTask(kind, host, params)
+	if err != nil {
+		return "", "", err
+	}
+	id := s.startTask(kind, target, tag, func(t *Task) {
 		for {
 			got, ok := s.agentServer.AgentTask(at.ID)
 			if !ok {
@@ -434,7 +444,7 @@ func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
-	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": id, "agent_task_id": at.ID})
+	return id, at.ID, nil
 }
 
 // ---- 远程恢复点并入列表 ----

@@ -168,6 +168,8 @@ systemctl list-timers sysos-backup-agent.timer
 - 运行中的系统做镜像属于**崩溃一致性**：建议配合 LVM 快照或停机窗口；
   恢复演练是硬门槛（见 principles.md §8）。
 - 恢复是 thin 写入：只回写存储过的块；`--zero-fill` 可选清零未存储区域。
+- 镜像定期用 `image-verify` 校验；整机还原（含裸机场景与引导修复）
+  见 [recovery.md](recovery.md)。
 
 ## 7. 升级与回滚
 

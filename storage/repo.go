@@ -534,40 +534,52 @@ func (r *Repo) LatestSnapshot() (*Snapshot, error) {
 // 增量备份必须以"同一主机、同一备份源"的上一个快照为基线。不同来源之间可能出现
 // 路径、大小、修改时间都相同而内容不同的文件，若跨来源复用块清单，
 // 就会把别的来源的数据写进本次恢复点。
+//
+// "最新"按快照的创建时间（Time）判定，而非 ID 字符串顺序：ID 的时间戳只到秒，
+// 同一秒内的多个快照其 ID 先后与创建先后无关。
 func (r *Repo) LatestSnapshotFor(host, source string) (*Snapshot, error) {
 	ids, err := r.snapshotIDs()
 	if err != nil {
 		return nil, err
 	}
+	var best *Snapshot
 	for _, id := range ids {
 		s, err := r.LoadSnapshot(id)
 		if err != nil {
 			continue
 		}
-		if s.Host == host && s.Source == source {
-			return s, nil
+		if s.Host != host || s.Source != source {
+			continue
+		}
+		if best == nil || s.Time > best.Time {
+			best = s
 		}
 	}
-	return nil, nil
+	return best, nil
 }
 
 // LatestFullSnapshotFor 返回指定主机与备份源最近一次完全备份（full）的快照；
 // 没有时返回 (nil, nil)。累计增量（differential）以它为基线。
+// 排序语义同 LatestSnapshotFor（按 Time，而非 ID）。
 func (r *Repo) LatestFullSnapshotFor(host, source string) (*Snapshot, error) {
 	ids, err := r.snapshotIDs()
 	if err != nil {
 		return nil, err
 	}
+	var best *Snapshot
 	for _, id := range ids {
 		s, err := r.LoadSnapshot(id)
 		if err != nil {
 			continue
 		}
-		if s.Host == host && s.Source == source && s.Mode == "full" {
-			return s, nil
+		if s.Host != host || s.Source != source || s.Mode != "full" {
+			continue
+		}
+		if best == nil || s.Time > best.Time {
+			best = s
 		}
 	}
-	return nil, nil
+	return best, nil
 }
 
 // ---- 校验 ----
