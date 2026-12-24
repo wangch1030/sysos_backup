@@ -267,3 +267,134 @@ func TestWebSnapshotDetail(t *testing.T) {
 	}
 	_ = srv
 }
+
+func TestWebSchedulesAndAlerts(t *testing.T) {
+	srv, ts := newTestServer(t)
+	token := login(t, ts)
+
+	src := filepath.Join(t.TempDir(), "src")
+	os.MkdirAll(src, 0o755)
+	os.WriteFile(filepath.Join(src, "s.txt"), []byte("scheduled backup data\n"), 0o644)
+
+	// 创建一条 1 秒周期的策略
+	res := post(t, ts, "/api/schedules", `{"name":"每1秒","source":"`+filepath.ToSlash(src)+`","tag":"sched","interval_sec":1}`, token)
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("创建策略失败: %d", res.StatusCode)
+	}
+	res.Body.Close()
+
+	// 启动调度器（tick 调小以便测试）
+	srv.tick = 50 * time.Millisecond
+	srv.Start()
+	defer srv.Stop()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		_, body := get(t, ts, "/api/snapshots", token)
+		if len(body["snapshots"].([]any)) >= 1 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_, body := get(t, ts, "/api/snapshots", token)
+	if len(body["snapshots"].([]any)) < 1 {
+		t.Fatal("调度应触发备份并产生快照")
+	}
+
+	// 列表与开关
+	_, body = get(t, ts, "/api/schedules", token)
+	schs := body["schedules"].([]any)
+	if len(schs) != 1 {
+		t.Fatalf("策略列表: %+v", schs)
+	}
+	id := schs[0].(map[string]any)["id"].(string)
+	res = post(t, ts, "/api/schedules/"+id+"/toggle", `{"enabled":false}`, token)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("toggle 失败: %d", res.StatusCode)
+	}
+	res = post(t, ts, "/api/schedules/"+id+"/toggle", `{"enabled":true}`, token)
+	res.Body.Close()
+	res = post(t, ts, "/api/schedules/"+id+"/toggle", `{"enabled":false}`, token)
+	res.Body.Close()
+
+	// 删除
+	req, _ := http.NewRequest("DELETE", ts.URL+"/api/schedules/"+id, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resDel, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDel.Body.Close()
+	if resDel.StatusCode != 200 {
+		t.Fatalf("删除失败: %d", resDel.StatusCode)
+	}
+
+	// 失败任务应产生告警
+	res = post(t, ts, "/api/backups", `{"source":"`+filepath.ToSlash(t.TempDir())+`/no-such-dir"}`, token)
+	var out struct {
+		TaskID string `json:"task_id"`
+	}
+	json.NewDecoder(res.Body).Decode(&out)
+	res.Body.Close()
+	for time.Now().Before(deadline) {
+		_, body := get(t, ts, "/api/tasks/"+out.TaskID, token)
+		if body["task"].(map[string]any)["status"] != "running" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_, body = get(t, ts, "/api/alerts", token)
+	alerts := body["alerts"].([]any)
+	if len(alerts) < 1 {
+		t.Fatalf("失败任务应产生告警: %+v", body["alerts"])
+	}
+}
+
+// TestWebStaticAssets 回归：静态资源必须返回自身内容（曾出现路径双重前缀
+// 导致所有 /static/* 都回退到 index.html，页面裸奔、JS 不加载）。
+func TestWebStaticAssets(t *testing.T) {
+	_, ts := newTestServer(t)
+	res, err := http.Get(ts.URL + "/static/style.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("style.css 应 200, got %d", res.StatusCode)
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
+		t.Fatalf("style.css Content-Type 应为 text/css, got %q", ct)
+	}
+	body := new(bytes.Buffer)
+	body.ReadFrom(res.Body)
+	if !strings.Contains(body.String(), "table-wrap") {
+		t.Fatal("style.css 内容不对（疑似回退到 index.html）")
+	}
+
+	res2, err := http.Get(ts.URL + "/static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res2.Body.Close()
+	if ct := res2.Header.Get("Content-Type"); !strings.Contains(ct, "javascript") && !strings.Contains(ct, "ecmascript") {
+		t.Fatalf("app.js Content-Type 应为 javascript, got %q", ct)
+	}
+	body2 := new(bytes.Buffer)
+	body2.ReadFrom(res2.Body)
+	if !strings.Contains(body2.String(), "renderSchedules") {
+		t.Fatal("app.js 内容不对（疑似回退到 index.html）")
+	}
+
+	// 首页与 SPA 回退
+	res3, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res3.Body.Close()
+	body3 := new(bytes.Buffer)
+	body3.ReadFrom(res3.Body)
+	if !strings.Contains(body3.String(), "<title>sysos_backup") {
+		t.Fatal("首页内容不对")
+	}
+}

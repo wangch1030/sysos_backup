@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +94,36 @@ type Server struct {
 	mu      sync.Mutex
 	tasks   []*Task
 	taskSeq int
+
+	schedMu sync.Mutex
+	scheds  []*Schedule
+	alerts  []*Alert
+	stop    chan struct{}
+	tick    time.Duration // 调度循环间隔（测试可调小）
+}
+
+// Schedule 是一条定时备份策略。
+type Schedule struct {
+	mu     sync.Mutex
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	Tag    string `json:"tag,omitempty"`
+	// 二选一：IntervalSec（周期）或 DailyAt（每日 HH:MM，本地时区）
+	IntervalSec int    `json:"interval_sec,omitempty"`
+	DailyAt     string `json:"daily_at,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	LastRun     int64  `json:"last_run,omitempty"`
+	LastResult  string `json:"last_result,omitempty"`
+}
+
+// Alert 是一条告警（任务失败等）。
+type Alert struct {
+	ID     string `json:"id"`
+	Time   int64  `json:"time"`
+	Kind   string `json:"kind"`
+	Target string `json:"target"`
+	Err    string `json:"err"`
 }
 
 // New 创建控制台服务。
@@ -106,6 +138,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, repo: repo, version: version.Version, token: newToken(), tokenTime: time.Now()}
 	s.password = pass
+	s.loadPersisted()
 	return s, nil
 }
 
@@ -164,6 +197,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/image-backups", s.authed(s.handleCreateImageBackup))
 	mux.HandleFunc("POST /api/image-restores", s.authed(s.handleCreateImageRestore))
 	mux.HandleFunc("GET /api/info", s.authed(s.handleInfo))
+	mux.HandleFunc("GET /api/schedules", s.authed(s.handleSchedules))
+	mux.HandleFunc("POST /api/schedules", s.authed(s.handleCreateSchedule))
+	mux.HandleFunc("DELETE /api/schedules/{id}", s.authed(s.handleDeleteSchedule))
+	mux.HandleFunc("POST /api/schedules/{id}/toggle", s.authed(s.handleToggleSchedule))
+	mux.HandleFunc("GET /api/alerts", s.authed(s.handleAlerts))
 
 	mux.HandleFunc("/", s.handleStatic)
 	return mux
@@ -245,7 +283,20 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"tasks_recent":     s.recentTasks(8),
 		"snapshots_recent": snaps,
 		"hosts":            s.hostList(snaps, imgs),
+		"alerts":           s.recentAlerts(8),
 	})
+}
+
+// recentAlerts 返回最近 n 条告警（新→旧）。
+func (s *Server) recentAlerts(n int) []*Alert {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	out := append([]*Alert(nil), s.alerts...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time > out[j].Time })
+	if len(out) > n {
+		out = out[:n]
+	}
+	return out
 }
 
 func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -416,6 +467,12 @@ func (s *Server) startTask(kind, target, tag string, run func(t *Task)) string {
 			}
 		}()
 		run(t)
+		t.mu.Lock()
+		st, errStr := t.Status, t.Error
+		t.mu.Unlock()
+		if st == "error" {
+			s.addAlert(t.Kind, t.Target, errors.New(errStr))
+		}
 	}()
 	return id
 }
@@ -564,13 +621,17 @@ func (s *Server) handleCreateImageRestore(w http.ResponseWriter, r *http.Request
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	if p == "" {
-		p = "index.html"
+		p = "static/index.html"
 	}
 	if strings.Contains(p, "..") {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(staticFS, "static/"+p)
+	// 嵌入根下就是 static/ 目录：/static/x.css 与 /x.css 都映射到 static/x.css
+	if !strings.HasPrefix(p, "static/") {
+		p = "static/" + p
+	}
+	data, err := fs.ReadFile(staticFS, p)
 	if err != nil {
 		// SPA 回退：非文件路径一律回到 index.html
 		data, err = fs.ReadFile(staticFS, "static/index.html")
@@ -578,7 +639,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		p = "index.html"
+		p = "static/index.html"
 	}
 	ctype := mime.TypeByExtension(filepath.Ext(p))
 	if ctype == "" {
@@ -620,4 +681,261 @@ func human(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// ---- 调度与告警 ----
+
+// Start 启动调度循环（幂等）。ListenAndServe/Serve 会自动调用。
+func (s *Server) Start() {
+	s.schedMu.Lock()
+	if s.stop != nil {
+		s.schedMu.Unlock()
+		return
+	}
+	s.stop = make(chan struct{})
+	stop := s.stop
+	s.schedMu.Unlock()
+	go s.schedLoop(stop)
+}
+
+// Stop 停止调度循环。
+func (s *Server) Stop() {
+	s.schedMu.Lock()
+	stop := s.stop
+	s.stop = nil
+	s.schedMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+}
+
+func (s *Server) schedLoop(stop chan struct{}) {
+	interval := s.tick
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+			s.runDueSchedules(time.Now())
+		}
+	}
+}
+
+// runDueSchedules 检查每条启用的策略是否到期，到期则发起备份任务。
+func (s *Server) runDueSchedules(now time.Time) {
+	s.schedMu.Lock()
+	list := append([]*Schedule(nil), s.scheds...)
+	s.schedMu.Unlock()
+	for _, sc := range list {
+		sc.mu.Lock()
+		if !sc.Enabled {
+			sc.mu.Unlock()
+			continue
+		}
+		due := false
+		switch {
+		case sc.IntervalSec > 0:
+			due = sc.LastRun == 0 || now.UnixNano()-sc.LastRun >= int64(sc.IntervalSec)*int64(time.Second)
+		case sc.DailyAt != "":
+			hh, mm, ok := parseHHMM(sc.DailyAt)
+			if ok && now.Hour() == hh && now.Minute() == mm {
+				due = sc.LastRun == 0 || time.Unix(0, sc.LastRun).Format("2006-01-02") != now.Format("2006-01-02")
+			}
+		}
+		if !due {
+			sc.mu.Unlock()
+			continue
+		}
+		sc.LastRun = now.UnixNano()
+		source, tag := sc.Source, sc.Tag
+		sc.mu.Unlock()
+		s.startTask("backup", source, tag, func(t *Task) {
+			opts := backup.Options{Progress: func(p backup.Progress) {
+				t.setProgress(-1, fmt.Sprintf("已扫描 %d 个文件，读取 %s", p.FilesScanned, human(p.BytesScanned)))
+			}}
+			snap, err := backup.BackupWith(s.repo, source, tag, opts)
+			if err != nil {
+				t.fail(err)
+				return
+			}
+			t.finish(map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats})
+		})
+	}
+}
+
+func parseHHMM(s string) (int, int, bool) {
+	if len(s) != 5 || s[2] != ':' {
+		return 0, 0, false
+	}
+	hh, err1 := strconv.Atoi(s[:2])
+	mm, err2 := strconv.Atoi(s[3:])
+	if err1 != nil || err2 != nil || hh > 23 || mm > 59 {
+		return 0, 0, false
+	}
+	return hh, mm, true
+}
+
+func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
+	s.schedMu.Lock()
+	out := append([]*Schedule(nil), s.scheds...)
+	s.schedMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"schedules": out})
+}
+
+func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		Source      string `json:"source"`
+		Tag         string `json:"tag"`
+		IntervalSec int    `json:"interval_sec"`
+		DailyAt     string `json:"daily_at"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if req.Name == "" || req.Source == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要 name 与 source"})
+		return
+	}
+	if req.IntervalSec <= 0 && req.DailyAt == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要 interval_sec 或 daily_at 之一"})
+		return
+	}
+	if req.DailyAt != "" {
+		if _, _, ok := parseHHMM(req.DailyAt); !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "daily_at 格式应为 HH:MM"})
+			return
+		}
+	}
+	s.schedMu.Lock()
+	sc := &Schedule{ID: fmt.Sprintf("sch-%d", len(s.scheds)+1), Name: req.Name, Source: req.Source,
+		Tag: req.Tag, IntervalSec: req.IntervalSec, DailyAt: req.DailyAt, Enabled: true}
+	s.scheds = append(s.scheds, sc)
+	s.persistSchedulesLocked()
+	s.schedMu.Unlock()
+	writeJSON(w, http.StatusAccepted, map[string]any{"schedule": sc})
+}
+
+func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.schedMu.Lock()
+	kept := s.scheds[:0]
+	found := false
+	for _, sc := range s.scheds {
+		if sc.ID == id {
+			found = true
+			continue
+		}
+		kept = append(kept, sc)
+	}
+	s.scheds = kept
+	if found {
+		s.persistSchedulesLocked()
+	}
+	s.schedMu.Unlock()
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "策略不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleToggleSchedule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	id := r.PathValue("id")
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	for _, sc := range s.scheds {
+		if sc.ID == id {
+			sc.mu.Lock()
+			sc.Enabled = req.Enabled
+			sc.mu.Unlock()
+			s.persistSchedulesLocked()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"error": "策略不存在"})
+}
+
+func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
+	s.schedMu.Lock()
+	out := append([]*Alert(nil), s.alerts...)
+	s.schedMu.Unlock()
+	// 新→旧
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time > out[j].Time })
+	writeJSON(w, http.StatusOK, map[string]any{"alerts": out})
+}
+
+// addAlert 记录一条告警并落盘（上限 200 条）。
+func (s *Server) addAlert(kind, target string, err error) {
+	s.schedMu.Lock()
+	a := &Alert{ID: fmt.Sprintf("alert-%d", time.Now().UnixNano()), Time: time.Now().UnixNano(), Kind: kind, Target: target, Err: err.Error()}
+	s.alerts = append(s.alerts, a)
+	if len(s.alerts) > 200 {
+		s.alerts = s.alerts[len(s.alerts)-200:]
+	}
+	s.persistAlertsLocked()
+	s.schedMu.Unlock()
+}
+
+func (s *Server) persistSchedulesLocked() {
+	b, err := json.MarshalIndent(s.scheds, "", "  ")
+	if err != nil {
+		return
+	}
+	writeJSONFile(filepath.Join(s.cfg.RepoDir, "schedules.json"), b)
+}
+
+func (s *Server) persistAlertsLocked() {
+	b, err := json.MarshalIndent(s.alerts, "", "  ")
+	if err != nil {
+		return
+	}
+	writeJSONFile(filepath.Join(s.cfg.RepoDir, "alerts.json"), b)
+}
+
+func writeJSONFile(path string, b []byte) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	os.Rename(name, path)
+}
+
+// loadPersisted 启动时读回调度策略与告警。
+func (s *Server) loadPersisted() {
+	if b, err := os.ReadFile(filepath.Join(s.cfg.RepoDir, "schedules.json")); err == nil {
+		var list []*Schedule
+		if json.Unmarshal(b, &list) == nil {
+			s.scheds = list
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(s.cfg.RepoDir, "alerts.json")); err == nil {
+		var list []*Alert
+		if json.Unmarshal(b, &list) == nil {
+			s.alerts = list
+		}
+	}
 }
