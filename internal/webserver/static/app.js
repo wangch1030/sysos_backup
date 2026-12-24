@@ -2,15 +2,17 @@
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
-const state = { token: localStorage.getItem("sb_token") || "", view: "overview", poll: null };
+const state = { token: localStorage.getItem("sb_token") || "", view: "overview", poll: null, agents: [], agentsEnabled: false, mtlsAddr: "" };
+const snapCache = {}; // 快照行缓存（远程恢复点的详情弹窗用行数据，无需再拉取）
+const imgCache = {};  // 镜像行 remote 标记缓存
 
 const SUBS = {
   overview: "仓库总览与最近活动",
-  snapshots: "文件备份的恢复点（快照）",
+  snapshots: "文件备份的恢复点（快照，含 agent 远程备份）",
   images: "整机块级镜像的恢复点",
   tasks: "备份 / 恢复 / 校验任务的实时进度",
   schedules: "定时备份策略",
-  hosts: "参与备份的主机与备份源",
+  hosts: "主机接入（签发凭据 / 下载 agent）与在线状态",
 };
 const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", schedules: "调度", hosts: "主机" };
 
@@ -18,9 +20,11 @@ const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像"
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
-function fmtTime(ns) {
-  if (!ns) return "—";
-  const d = new Date(Number(ns) / 1e6);
+function fmtTime(v) {
+  if (!v) return "—";
+  // 兼容两种来源：Go time.Time 的 ISO 字符串、UnixNano 数字。
+  const d = typeof v === "string" ? new Date(v) : new Date(Number(v) / 1e6);
+  if (isNaN(d.getTime())) return "—";
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
@@ -32,6 +36,22 @@ function fmtBytes(n) {
   return `${v.toFixed(i ? 1 : 0)} ${u[i]}`;
 }
 function fmtNum(n) { return (n ?? 0).toLocaleString("zh-CN"); }
+function modeName(m) {
+  return { full: "完全", incremental: "增量", differential: "累计增量" }[m] || "—";
+}
+function modeBadge(m) {
+  const cls = { full: "done", incremental: "", differential: "plain" }[m] ?? "plain";
+  return `<span class="badge ${cls}">${modeName(m)}</span>`;
+}
+
+/* 执行主机下拉：本机 + 在线 agent（fetch 保证新鲜） */
+async function hostOptions(allowLocal) {
+  let agents = [];
+  try { agents = (await api("/api/agents")).agents || []; } catch (e) { /* 未启用 */ }
+  state.agents = agents;
+  const opts = allowLocal ? `<option value="">本机（控制台仓库）</option>` : "";
+  return opts + agents.map((a) => `<option value="${esc(a.host)}">${esc(a.host)}${a.busy ? "（忙碌）" : ""}</option>`).join("");
+}
 
 const ICON_EMPTY = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>`;
 const wrap = (html) => `<div class="table-wrap">${html}</div>`;
@@ -128,6 +148,7 @@ async function renderOverview(el) {
       ${statCard("镜像", fmtNum(o.images.count), o.images.latest ? "最近 " + fmtTime(o.images.latest) : "暂无")}
       ${statCard("运行中任务", fmtNum(running), running ? "见任务页" : "", running ? "" : "")}
       ${statCard("参与主机", fmtNum((o.hosts || []).length))}
+      ${state.agentsEnabled ? statCard("在线 agent", fmtNum(state.agents.length), state.agents.length ? "可派发任务" : "暂无接入") : ""}
       ${statCard("告警", fmtNum(alerts.length), alerts.length ? "最近失败见下" : "", alerts.length ? "alert" : "")}
     </div>
     ${alerts.length ? `<div class="panel"><h3>最近告警 <span class="muted">任务失败记录</span></h3>${wrap(alertTable(alerts.slice(0, 8)))}</div>` : ""}
@@ -188,19 +209,26 @@ async function renderTasks(el) {
 /* ---------- 快照 ---------- */
 function snapshotTable(list) {
   if (!list.length) return `<div class="empty">${ICON_EMPTY}<p>暂无快照。点击右上角"新建备份"开始。</p></div>`;
-  return `<table><thead><tr><th>快照ID</th><th>时间</th><th>主机</th><th>标签</th><th class="num">文件数</th><th class="num">原始大小</th><th>读取失败</th></tr></thead><tbody>${
-    list.map((s) => `<tr data-snap="${esc(s.id)}"><td class="mono">${esc(s.id)}</td><td>${fmtTime(s.time)}</td>
-      <td>${esc(s.host)}</td><td>${esc(s.tag || "")}</td><td class="num">${fmtNum(s.files)}</td>
+  list.forEach((s) => { snapCache[s.id] = s; });
+  return `<table><thead><tr><th>快照ID</th><th>时间</th><th>主机</th><th>模式</th><th>标签</th><th class="num">文件数</th><th class="num">原始大小</th><th>读取失败</th></tr></thead><tbody>${
+    list.map((s) => `<tr data-snap="${esc(s.id)}"><td class="mono">${esc(s.id)}${s.remote ? ` <span class="badge plain">远程</span>` : ""}</td><td>${fmtTime(s.time)}</td>
+      <td>${esc(s.host)}</td><td>${modeBadge(s.mode)}</td><td>${esc(s.tag || "")}</td><td class="num">${fmtNum(s.files)}</td>
       <td class="num">${fmtBytes(s.raw_size)}</td>
       <td>${s.file_errors ? `<span class="badge error">${s.file_errors} 个失败</span>` : `<span class="muted">0</span>`}</td></tr>`).join("")
   }</tbody></table>`;
 }
 function bindSnapshotRows() {
-  document.querySelectorAll("tr[data-snap]").forEach((tr) => { tr.onclick = () => showSnapshot(tr.dataset.snap); });
+  document.querySelectorAll("tr[data-snap]").forEach((tr) => {
+    tr.onclick = () => {
+      const row = snapCache[tr.dataset.snap];
+      if (row && row.remote) showRemoteSnapshot(row);
+      else showSnapshot(tr.dataset.snap);
+    };
+  });
 }
 async function renderSnapshots(el) {
   const snapshots = (await api("/api/snapshots")).snapshots || [];
-  el.innerHTML = `<div class="panel"><h3>文件快照 <span class="muted">${snapshots.length} 个</span></h3>${wrap(snapshotTable(snapshots))}</div>`;
+  el.innerHTML = `<div class="panel"><h3>文件快照 <span class="muted">${snapshots.length} 个（含 agent 远程备份）</span></h3>${wrap(snapshotTable(snapshots))}</div>`;
   bindSnapshotRows();
 }
 async function showSnapshot(id) {
@@ -238,13 +266,48 @@ function restoreDialog(snapID) {
   };
 }
 
+/* 远程恢复点（agent 备份产生）：文档是服务端密文，控制台只见索引；
+   恢复必须派发到某台在线主机执行——这正是"还原到其他地方"。 */
+function showRemoteSnapshot(row) {
+  openModal("快照 " + row.id + "（远程）", `
+    <div class="kv"><b>主机 / 备份源</b><span>${esc(row.host)} · ${esc(row.source)}</span>
+    <b>模式 / 标签</b><span>${modeBadge(row.mode)} ${esc(row.tag || "")}</span>
+    <b>时间</b><span>${fmtTime(row.time)}</span>
+    <b>规模</b><span>文件 ${fmtNum(row.files)}，原始大小 ${fmtBytes(row.raw_size)}</span></div>
+    <p class="muted">该恢复点由 agent 备份，快照文档在服务端以密文保存（E2E），
+    控制台仅展示索引元数据。恢复需派发到一台在线主机执行。</p>`,
+    `<button class="primary" id="m-restore">恢复到主机…</button>`);
+  $("#m-restore").onclick = () => remoteRestoreDialog(row.id);
+}
+async function remoteRestoreDialog(snapID) {
+  const hosts = await hostOptions(false);
+  if (!hosts) { toast("没有在线 agent：请先在「主机」页接入并启动", true); return; }
+  openModal("恢复快照到主机", `
+    <label class="field"><span>快照</span><input value="${esc(snapID)}" disabled></label>
+    <label class="field"><span>执行主机</span><select id="m-host">${hosts}</select></label>
+    <label class="field"><span>目标目录</span><input id="m-dest" placeholder="该主机上的目录，例如 /srv/restore"></label>
+    <p class="muted">任务将派发到所选主机的常驻 agent 执行，进度见任务页。</p>`,
+    `<button id="m-go" class="primary">派发恢复</button>`);
+  $("#m-go").onclick = async () => {
+    const host = $("#m-host").value, dest = $("#m-dest").value.trim();
+    if (!dest) { toast("请填写目标目录", true); return; }
+    try {
+      await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "restore", host, snapshot_id: snapID, dest }) });
+      closeModal(); toast("恢复任务已派发，可在任务页查看进度");
+      setView("tasks");
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
 /* ---------- 镜像 ---------- */
 async function renderImages(el) {
-  const images = (await api("/api/images")).images || [];
-  const rows = images.map((m) => `<tr data-img="${esc(m.id)}"><td class="mono">${esc(m.id)}</td><td>${fmtTime(m.time)}</td>
+  const d = await api("/api/images");
+  const images = [...(d.images || []), ...(d.remote_images || []).map((m) => ({ ...m, __remote: true }))];
+  images.forEach((m) => { imgCache[m.id] = !!m.__remote; });
+  const rows = images.map((m) => `<tr data-img="${esc(m.id)}"><td class="mono">${esc(m.id)}${m.__remote ? ` <span class="badge plain">远程</span>` : ""}</td><td>${fmtTime(m.time)}</td>
     <td>${esc(m.host)}</td><td>${esc(m.tag || "")}</td><td class="num">${fmtBytes(m.disk_size)}</td>
     <td>${esc(m.layout.style)}${m.layout.full_disk_scan ? "（全盘扫描）" : ""}</td><td class="num">${fmtBytes(imageStoredBytes(m))}</td></tr>`).join("");
-  el.innerHTML = `<div class="panel"><h3>镜像 <span class="muted">${images.length} 个</span></h3>
+  el.innerHTML = `<div class="panel"><h3>镜像 <span class="muted">${images.length} 个（含 agent 远程镜像）</span></h3>
     ${images.length ? wrap(`<table><thead><tr><th>镜像ID</th><th>时间</th><th>主机</th><th>标签</th><th class="num">磁盘</th><th>布局</th><th class="num">有效数据</th></tr></thead><tbody>${rows}</tbody></table>`)
       : `<div class="empty">${ICON_EMPTY}<p>暂无镜像。点击右上角"镜像备份"，选择磁盘或镜像文件开始。</p></div>`}</div>`;
   document.querySelectorAll("tr[data-img]").forEach((tr) => { tr.onclick = () => showImage(tr.dataset.img); });
@@ -256,7 +319,7 @@ function imageStoredBytes(m) {
 }
 async function showImage(id) {
   try {
-    const { image: m } = await api("/api/images/" + encodeURIComponent(id));
+    const { image: m, remote } = await api("/api/images/" + encodeURIComponent(id));
     const parts = (m.layout.partitions || []).map((p) =>
       `<tr><td>${p.index}</td><td class="num">${fmtBytes(p.start_byte)} – ${fmtBytes(p.end_byte)}</td><td>${esc(p.type)}</td><td>${esc(p.name || "")}</td><td>${esc(p.collector || "整区采集")}</td></tr>`).join("");
     const notes = (m.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
@@ -269,23 +332,38 @@ async function showImage(id) {
       ${notes ? `<h4>注记</h4><ul>${notes}</ul>` : ""}
       <h4>分区</h4>${wrap(`<table><thead><tr><th>#</th><th>范围</th><th>类型</th><th>名称</th><th>采集器</th></tr></thead><tbody>${parts || `<tr><td colspan="5" class="muted">无分区表（全盘扫描）</td></tr>`}</tbody></table>`)}`,
       `<button class="primary" id="m-img-restore">恢复此镜像…</button>`);
-    $("#m-img-restore").onclick = () => imageRestoreDialog(m.id);
+    $("#m-img-restore").onclick = () => imageRestoreDialog(m.id, !!remote);
   } catch (e) { toast(e.message, true); }
 }
-function imageRestoreDialog(id) {
-  openModal("恢复镜像", `
+async function imageRestoreDialog(id, remote) {
+  // 远程镜像（agent 备份产生，块在服务端）：恢复必须派发到在线主机；
+  // 本地镜像：在本机恢复。
+  let hostField = "";
+  if (remote) {
+    const hosts = await hostOptions(false);
+    if (!hosts) { toast("没有在线 agent：请先在「主机」页接入并启动", true); return; }
+    hostField = `<label class="field"><span>执行主机</span><select id="m-host">${hosts}</select></label>`;
+  }
+  openModal("恢复镜像" + (remote ? "到主机" : ""), `
     <label class="field"><span>镜像</span><input value="${esc(id)}" disabled></label>
+    ${hostField}
     <label class="field"><span>目标磁盘 / 文件</span><input id="m-dev" placeholder="例如 /dev/sda 或 \\\\.\\PhysicalDrive1"></label>
     <label class="check"><input type="checkbox" id="m-zf"> 显式清零分区内未存储区域（默认 thin 写入）</label>
     <p class="error">警告：目标磁盘原有数据将被覆盖，操作不可逆。</p>`,
-    `<button id="m-go" class="primary">开始恢复</button>`);
+    `<button id="m-go" class="primary">${remote ? "派发恢复" : "开始恢复"}</button>`);
   $("#m-go").onclick = async () => {
     const dev = $("#m-dev").value.trim();
     if (!dev) { toast("请填写目标磁盘", true); return; }
-    if (!confirm(`确认将镜像恢复到 ${dev}？该磁盘原有数据将被覆盖！`)) return;
+    const host = $("#m-host") ? $("#m-host").value : "";
+    if (remote && !host) { toast("请选择执行主机", true); return; }
+    if (!confirm(`确认将镜像恢复到 ${host ? host + " 的 " : ""}${dev}？该磁盘原有数据将被覆盖！`)) return;
     try {
-      await api("/api/image-restores", { method: "POST", body: JSON.stringify({ image_id: id, device: dev, zero_fill: $("#m-zf").checked }) });
-      closeModal(); toast("镜像恢复任务已创建");
+      if (remote) {
+        await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "image-restore", host, image_id: id, dest: dev, zero_fill: $("#m-zf").checked }) });
+      } else {
+        await api("/api/image-restores", { method: "POST", body: JSON.stringify({ image_id: id, device: dev, zero_fill: $("#m-zf").checked }) });
+      }
+      closeModal(); toast(remote ? "镜像恢复任务已派发" : "镜像恢复任务已创建");
       setView("tasks");
     } catch (e) { toast(e.message, true); }
   };
@@ -355,44 +433,142 @@ function newSchedDialog() {
   };
 }
 
-/* ---------- 主机 ---------- */
+/* ---------- 主机（接入 + 在线状态） ---------- */
 async function renderHosts(el) {
-  const hosts = (await api("/api/hosts")).hosts || [];
-  const rows = hosts.map((h) => `<tr><td>${esc(h.host)}</td><td class="num">${fmtNum(h.snapshots)}</td>
+  const [ag, en, hosts] = await Promise.all([
+    api("/api/agents").catch(() => ({ enabled: false, agents: [] })),
+    api("/api/agents/enrolled").catch(() => ({ hosts: [] })),
+    api("/api/hosts").catch(() => ({ hosts: [] })),
+  ]);
+  state.agentsEnabled = !!ag.enabled;
+  state.agents = ag.agents || [];
+
+  const onlineRows = (ag.agents || []).map((a) => `<tr>
+    <td>${esc(a.host)}</td><td>${fmtTime(a.connected)}</td><td>${fmtTime(a.last_seen)}</td>
+    <td><span class="badge ${a.busy ? "" : "done"}">${a.busy ? "执行任务中" : "空闲"}</span></td></tr>`).join("");
+  const enrolledRows = (en.hosts || []).map((h) => `<tr>
+    <td>${esc(h.host)}</td><td>${fmtTime(h.issued_at)}</td>
+    <td><span class="badge ${h.online ? "done" : "plain"}">${h.online ? "在线" : "离线"}</span></td>
+    <td><a href="${bundleUrl(h.host)}" download>下载接入包</a></td></tr>`).join("");
+  const hostRows = (hosts.hosts || []).map((h) => `<tr><td>${esc(h.host)}</td><td class="num">${fmtNum(h.snapshots)}</td>
     <td class="num">${fmtNum(h.images)}</td><td>${fmtTime(h.last_backup)}</td>
     <td class="wrap">${(h.sources || []).map(esc).join("<br>")}</td></tr>`).join("");
-  el.innerHTML = `<div class="panel"><h3>主机 <span class="muted">${hosts.length} 台</span></h3>
-    ${hosts.length ? wrap(`<table><thead><tr><th>主机</th><th class="num">快照</th><th class="num">镜像</th><th>最近备份</th><th>备份源</th></tr></thead><tbody>${rows}</tbody></table>`)
-      : `<div class="empty">${ICON_EMPTY}<p>暂无主机数据。完成一次备份后这里会出现记录。</p></div>`}</div>`;
+
+  const enabledHint = ag.enabled ? "" : `
+    <div class="panel"><h3>agent 编排未启用</h3>
+    <p class="muted">用以下命令重启控制台即可启用（服务目录必须与仓库目录分开）：</p>
+    <pre>sysos_backup web serve &lt;仓库目录&gt; --mtls-addr :8443 --server-dir &lt;服务目录&gt;</pre></div>`;
+
+  el.innerHTML = `
+    ${enabledHint}
+    <div class="panel"><h3>在线 agent <span class="muted">${(ag.agents || []).length} 台</span>
+      <button class="primary" id="btn-enroll">＋ 接入新主机</button></h3>
+      ${ag.enabled
+        ? (ag.agents || []).length
+          ? wrap(`<table><thead><tr><th>主机</th><th>接入时间</th><th>最近心跳</th><th>状态</th></tr></thead><tbody>${onlineRows}</tbody></table>`)
+          : `<div class="empty">${ICON_EMPTY}<p>暂无在线 agent。签发凭据并在目标主机安装后，这里会显示连接状态。</p></div>`
+        : ""}
+    </div>
+    <div class="panel"><h3>已签发凭据的主机 <span class="muted">${(en.hosts || []).length} 台</span></h3>
+      ${(en.hosts || []).length
+        ? wrap(`<table><thead><tr><th>主机</th><th>签发时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${enrolledRows}</tbody></table>`)
+        : `<div class="empty">${ICON_EMPTY}<p>暂无记录。点击"接入新主机"签发凭据并生成下载包。</p></div>`}
+    </div>
+    <div class="panel"><h3>仓库活动（按主机） <span class="muted">本地仓库快照/镜像统计</span></h3>
+      ${(hosts.hosts || []).length
+        ? wrap(`<table><thead><tr><th>主机</th><th class="num">快照</th><th class="num">镜像</th><th>最近备份</th><th>备份源</th></tr></thead><tbody>${hostRows}</tbody></table>`)
+        : `<div class="empty">${ICON_EMPTY}<p>暂无主机数据。完成一次备份后这里会出现记录。</p></div>`}
+    </div>`;
+  const btn = $("#btn-enroll");
+  if (btn) btn.onclick = enrollDialog;
+}
+
+function bundleUrl(host) {
+  const addr = state.mtlsAddr ? "&server_addr=" + encodeURIComponent(state.mtlsAddr) : "";
+  return `/api/agents/bundle?host=${encodeURIComponent(host)}${addr}`;
+}
+
+function enrollDialog() {
+  openModal("接入新主机", `
+    <label class="field"><span>主机标识</span><input id="m-host" placeholder="例如 web-node-01（将作为证书 CN，须与 agent --host-id 一致）"></label>
+    <label class="field"><span>服务端地址（主机可访问）</span><input id="m-addr" value="${esc(state.mtlsAddr || "")}" placeholder="例如 192.168.1.10:8443"></label>
+    <p class="muted">签发后生成接入包：客户端证书 + 团队密钥 + 安装脚本 + systemd 单元 + 说明。<br>
+    在目标主机解压后执行 <code>sudo ./install-agent.sh</code> 即完成安装（需先下载程序放到同目录）。</p>`,
+    `<button id="m-go" class="primary">签发并生成接入包</button>`);
+  $("#m-go").onclick = async () => {
+    const host = $("#m-host").value.trim();
+    if (!host) { toast("请填写主机标识", true); return; }
+    const addr = $("#m-addr").value.trim();
+    try {
+      const res = await api("/api/agents/enroll", { method: "POST", body: JSON.stringify({ host_id: host }) });
+      const bundle = res.bundle_url + (addr ? "&server_addr=" + encodeURIComponent(addr) : "");
+      openModal("接入包已生成：" + esc(host), `
+        ${res.team_key_generated ? `<p class="error">已自动生成团队密钥 team.key（首次接入）——它是全部远程备份的解密钥匙，请立即离线保存，丢失即数据不可恢复。</p>` : ""}
+        <ol>
+          <li><a href="${bundle}" download>下载接入包</a>（证书 + 密钥 + 安装脚本 + 服务单元）</li>
+          <li><a href="/api/agent/binary" download>下载程序</a>（sysos_backup，与控制台同一二进制），放入接入包目录</li>
+          <li>在目标主机解压后执行：<code>sudo ./install-agent.sh</code></li>
+        </ol>
+        <p class="muted">安装完成后回到本页，该主机会显示为在线，即可对它派发备份/恢复任务。</p>`,
+        `<button id="m-done" class="primary">完成</button>`);
+      $("#m-done").onclick = () => { closeModal(); renderHosts($("#content")); };
+    } catch (e) { toast(e.message, true); }
+  };
 }
 
 /* ---------- 新建动作 ---------- */
-$("#btn-backup").onclick = () => {
+$("#btn-backup").onclick = async () => {
+  const hosts = await hostOptions(true);
   openModal("新建文件备份", `
     <label class="field"><span>备份源目录</span><input id="m-src" placeholder="例如 /home/user/data 或 D:\\projects"></label>
-    <label class="field"><span>标签（可选）</span><input id="m-tag" placeholder="例如 每日"></label>`,
+    <label class="field"><span>备份模式</span><select id="m-bkmode">
+      <option value="incremental">增量（相对上一个快照的变化，默认）</option>
+      <option value="full">完全（读取全部文件，块仍去重）</option>
+      <option value="differential">累计增量（相对最近一次完全备份）</option>
+    </select></label>
+    <label class="field"><span>执行主机</span><select id="m-host">${hosts}</select></label>
+    <label class="field"><span>标签（可选）</span><input id="m-tag" placeholder="例如 每日"></label>
+    <p class="muted">选"本机"在控制台仓库执行；选在线主机则派发到它的 agent 执行（进度见任务页）。</p>`,
     `<button id="m-go" class="primary">开始备份</button>`);
   $("#m-go").onclick = async () => {
     const src = $("#m-src").value.trim();
     if (!src) { toast("请填写备份源", true); return; }
+    const host = $("#m-host").value;
+    const body = { source: src, tag: $("#m-tag").value.trim(), mode: $("#m-bkmode").value };
     try {
-      await api("/api/backups", { method: "POST", body: JSON.stringify({ source: src, tag: $("#m-tag").value.trim() }) });
-      closeModal(); toast("备份任务已创建"); setView("tasks");
+      if (host) {
+        await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "backup", host, ...body }) });
+        toast("备份任务已派发到 " + host);
+      } else {
+        await api("/api/backups", { method: "POST", body: JSON.stringify(body) });
+        toast("备份任务已创建");
+      }
+      closeModal(); setView("tasks");
     } catch (e) { toast(e.message, true); }
   };
 };
-$("#btn-image-backup").onclick = () => {
+$("#btn-image-backup").onclick = async () => {
+  const hosts = await hostOptions(true);
   openModal("新建镜像备份", `
     <label class="field"><span>磁盘 / 镜像文件</span><input id="m-dev" placeholder="例如 /dev/sda 或 \\\\.\\PhysicalDrive1"></label>
+    <label class="field"><span>执行主机</span><select id="m-host">${hosts}</select></label>
     <label class="field"><span>标签（可选）</span><input id="m-tag"></label>
-    <p class="muted">将解析 GPT/MBR 并跳过未分区空隙与空闲簇；运行中的系统建议先做快照或停机。</p>`,
+    <p class="muted">将解析 GPT/MBR 并跳过未分区空隙与空闲簇；运行中的系统建议先做快照或停机。
+    选在线主机则派发到它的 agent 执行。</p>`,
     `<button id="m-go" class="primary">开始镜像备份</button>`);
   $("#m-go").onclick = async () => {
     const dev = $("#m-dev").value.trim();
     if (!dev) { toast("请填写磁盘/文件", true); return; }
+    const host = $("#m-host").value;
     try {
-      await api("/api/image-backups", { method: "POST", body: JSON.stringify({ device: dev, tag: $("#m-tag").value.trim() }) });
-      closeModal(); toast("镜像备份任务已创建"); setView("tasks");
+      if (host) {
+        await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "image-backup", host, device: dev, tag: $("#m-tag").value.trim() }) });
+        toast("镜像备份任务已派发到 " + host);
+      } else {
+        await api("/api/image-backups", { method: "POST", body: JSON.stringify({ device: dev, tag: $("#m-tag").value.trim() }) });
+        toast("镜像备份任务已创建");
+      }
+      closeModal(); setView("tasks");
     } catch (e) { toast(e.message, true); }
   };
 };
@@ -421,6 +597,9 @@ async function boot() {
   try {
     const info = await api("/api/info");
     $("#foot-version").textContent = "v" + (info.version || "?");
+    state.agentsEnabled = !!info.agents_enabled;
+    state.mtlsAddr = info.agent_mtls_addr || "";
+    try { state.agents = (await api("/api/agents")).agents || []; } catch (e) { /* 未启用 */ }
     showApp();
     setView("overview");
     startPoll();

@@ -485,6 +485,7 @@ func (r *Repo) ListSnapshots() ([]SnapshotInfo, error) {
 func (s *Snapshot) Info() SnapshotInfo {
 	info := SnapshotInfo{
 		ID: s.ID, Time: s.Time, Host: s.Host, Source: s.Source, Tag: s.Tag,
+		Mode:       s.Mode,
 		Files:      len(s.Files),
 		FileErrors: len(s.Errors),
 	}
@@ -544,6 +545,25 @@ func (r *Repo) LatestSnapshotFor(host, source string) (*Snapshot, error) {
 			continue
 		}
 		if s.Host == host && s.Source == source {
+			return s, nil
+		}
+	}
+	return nil, nil
+}
+
+// LatestFullSnapshotFor 返回指定主机与备份源最近一次完全备份（full）的快照；
+// 没有时返回 (nil, nil)。累计增量（differential）以它为基线。
+func (r *Repo) LatestFullSnapshotFor(host, source string) (*Snapshot, error) {
+	ids, err := r.snapshotIDs()
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		s, err := r.LoadSnapshot(id)
+		if err != nil {
+			continue
+		}
+		if s.Host == host && s.Source == source && s.Mode == "full" {
 			return s, nil
 		}
 	}

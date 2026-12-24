@@ -28,6 +28,7 @@ import (
 
 	"sysos_backup/backup"
 	"sysos_backup/image"
+	"sysos_backup/internal/server"
 	"sysos_backup/internal/version"
 	"sysos_backup/storage"
 )
@@ -46,6 +47,14 @@ type Config struct {
 	// PasswordFile 是口令文件；为空时使用 <RepoDir>/web-password，
 	// 不存在则生成随机口令写入（0600）并打印一次。
 	PasswordFile string
+
+	// AgentServer 非空时启用 agent 编排集成：主机接入（证书签发 +
+	// 下载包）、任务派发、远程恢复点展示。由 cmd 在启动内置 mTLS
+	// 服务（--mtls-addr/--server-dir）后注入。
+	AgentServer *server.Server
+
+	// MTLSAddr 是内置 mTLS 服务的监听地址（仅用于界面提示，可空）。
+	MTLSAddr string
 }
 
 // Task 是一次异步任务（备份/恢复/校验/镜像）。
@@ -83,10 +92,11 @@ func (t *Task) addLog(line string) {
 
 // Server 控制台服务。
 type Server struct {
-	cfg      Config
-	repo     *storage.Repo
-	version  string
-	password string
+	cfg         Config
+	repo        *storage.Repo
+	version     string
+	password    string
+	agentServer *server.Server
 
 	token     string
 	tokenTime time.Time
@@ -136,7 +146,7 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, repo: repo, version: version.Version, token: newToken(), tokenTime: time.Now()}
+	s := &Server{cfg: cfg, repo: repo, version: version.Version, token: newToken(), tokenTime: time.Now(), agentServer: cfg.AgentServer}
 	s.password = pass
 	s.loadPersisted()
 	return s, nil
@@ -203,6 +213,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/schedules/{id}", s.authed(s.handleDeleteSchedule))
 	mux.HandleFunc("POST /api/schedules/{id}/toggle", s.authed(s.handleToggleSchedule))
 	mux.HandleFunc("GET /api/alerts", s.authed(s.handleAlerts))
+
+	// agent 编排（主机接入 / 任务派发 / 程序下载）
+	mux.HandleFunc("GET /api/agents", s.authed(s.handleAgents))
+	mux.HandleFunc("GET /api/agents/enrolled", s.authed(s.handleEnrolled))
+	mux.HandleFunc("POST /api/agents/enroll", s.authed(s.handleEnroll))
+	mux.HandleFunc("GET /api/agents/bundle", s.authed(s.handleAgentBundle))
+	mux.HandleFunc("GET /api/agent/binary", s.authed(s.handleAgentBinary))
+	mux.HandleFunc("POST /api/dispatch", s.authed(s.handleDispatch))
 
 	mux.HandleFunc("/", s.handleStatic)
 	return mux
@@ -300,6 +318,21 @@ func (s *Server) recentAlerts(n int) []*Alert {
 	return out
 }
 
+// snapshotRow 是控制台快照表的行：本地快照与远程（agent 备份、服务端索引）
+// 恢复点合并展示，remote 标记来源。
+type snapshotRow struct {
+	ID         string `json:"id"`
+	Time       int64  `json:"time"`
+	Host       string `json:"host"`
+	Source     string `json:"source"`
+	Tag        string `json:"tag,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	Files      int    `json:"files"`
+	FileErrors int    `json:"file_errors"`
+	RawSize    int64  `json:"raw_size"`
+	Remote     bool   `json:"remote,omitempty"`
+}
+
 func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
 	list, err := s.repo.ListSnapshots()
 	if err != nil {
@@ -307,16 +340,28 @@ func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, source := r.URL.Query().Get("host"), r.URL.Query().Get("source")
-	out := make([]storage.SnapshotInfo, 0, len(list))
-	for _, si := range list {
-		if host != "" && si.Host != host {
-			continue
-		}
-		if source != "" && si.Source != source {
-			continue
-		}
-		out = append(out, si)
+	match := func(h, src string) bool {
+		return (host == "" || h == host) && (source == "" || src == source)
 	}
+	out := make([]snapshotRow, 0, len(list))
+	for _, si := range list {
+		if !match(si.Host, si.Source) {
+			continue
+		}
+		out = append(out, snapshotRow{
+			ID: si.ID, Time: si.Time, Host: si.Host, Source: si.Source,
+			Tag: si.Tag, Mode: si.Mode, Files: si.Files,
+			FileErrors: si.FileErrors, RawSize: si.RawSize,
+		})
+	}
+	// 远程恢复点（agent 备份产生的）：只有索引级元数据，文档是密文。
+	for _, row := range s.remoteSnapshotRows() {
+		if !match(row.Host, row.Source) {
+			continue
+		}
+		out = append(out, row)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time > out[j].Time })
 	writeJSON(w, http.StatusOK, map[string]any{"snapshots": out})
 }
 
@@ -345,12 +390,18 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"images": list})
+	// 远程镜像（agent 派发的镜像备份）：元数据登记在服务端，内容块是密文。
+	writeJSON(w, http.StatusOK, map[string]any{"images": list, "remote_images": s.remoteImageMetas()})
 }
 
 func (s *Server) handleImageDetail(w http.ResponseWriter, r *http.Request) {
-	m, err := s.repo.LoadImage(r.PathValue("id"))
+	id := r.PathValue("id")
+	m, err := s.repo.LoadImage(id)
 	if err != nil {
+		if rm, ok := s.imageDetailRemote(id); ok {
+			writeJSON(w, http.StatusOK, map[string]any{"image": rm, "remote": true})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
@@ -421,7 +472,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"version": s.version, "repo": s.repo.Root(), "encrypted": s.repo.Encrypted()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":         s.version,
+		"repo":            s.repo.Root(),
+		"encrypted":       s.repo.Encrypted(),
+		"agents_enabled":  s.agentReady(),
+		"agent_mtls_addr": s.cfg.MTLSAddr,
+	})
 }
 
 // ---- 任务接口 ----
@@ -506,13 +563,14 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Source string `json:"source"`
 		Tag    string `json:"tag"`
+		Mode   string `json:"mode"` // full / incremental / differential（缺省 incremental）
 	}
 	if err := readJSON(r, &req); err != nil || req.Source == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要 source 字段"})
 		return
 	}
 	id := s.startTask("backup", req.Source, req.Tag, func(t *Task) {
-		opts := backup.Options{Progress: func(p backup.Progress) {
+		opts := backup.Options{Mode: req.Mode, Progress: func(p backup.Progress) {
 			t.setProgress(-1, fmt.Sprintf("已扫描 %d 个文件，读取 %s，新写入 %s", p.FilesScanned, human(p.BytesScanned), human(p.BytesUploaded)))
 			if p.Current != "" {
 				t.addLog(p.Current)
@@ -913,21 +971,21 @@ func (s *Server) persistAlertsLocked() {
 	writeJSONFile(filepath.Join(s.cfg.RepoDir, "alerts.json"), b)
 }
 
-func writeJSONFile(path string, b []byte) {
+func writeJSONFile(path string, b []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
-		return
+		return err
 	}
 	name := tmp.Name()
 	defer os.Remove(name)
 	if _, err := tmp.Write(b); err != nil {
 		tmp.Close()
-		return
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return
+		return err
 	}
-	os.Rename(name, path)
+	return os.Rename(name, path)
 }
 
 // loadPersisted 启动时读回调度策略与告警。

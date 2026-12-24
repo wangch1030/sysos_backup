@@ -44,6 +44,7 @@ type Control struct {
 	DocB64     string          `json:"doc_b64,omitempty"`     // commit/get：加密后的快照文档（base64）
 	Files      int             `json:"files,omitempty"`       // commit：文件数
 	RawSize    int64           `json:"raw_size,omitempty"`    // commit：逻辑数据量
+	Mode       string          `json:"mode,omitempty"`        // commit：备份模式（full/incremental/differential）
 	ImageID    string          `json:"image_id,omitempty"`    // image-load：镜像 ID
 	Meta       json.RawMessage `json:"meta,omitempty"`        // image-save/image-load：镜像元数据（明文 JSON）
 
@@ -70,6 +71,7 @@ type TaskMsg struct {
 	Source     string          `json:"source,omitempty"` // 文件备份源
 	Device     string          `json:"device,omitempty"` // 镜像备份设备 / 镜像恢复目标
 	Tag        string          `json:"tag,omitempty"`
+	Mode       string          `json:"mode,omitempty"` // backup：full / incremental / differential
 	Dest       string          `json:"dest,omitempty"` // 恢复目标
 	SnapshotID string          `json:"snapshot_id,omitempty"`
 	ImageID    string          `json:"image_id,omitempty"`
@@ -87,6 +89,7 @@ type IndexEntry struct {
 	Host    string `json:"host"`
 	Source  string `json:"source"`
 	Tag     string `json:"tag,omitempty"`
+	Mode    string `json:"mode,omitempty"` // 备份模式（full/incremental/differential）
 	Files   int    `json:"files"`
 	RawSize int64  `json:"raw_size"`
 	// Blob 是服务端内部字段（加密文档的 blob 指纹）；agent 侧忽略。

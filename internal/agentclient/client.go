@@ -229,10 +229,10 @@ func (c *Client) FetchChunk(digest string) ([]byte, error) {
 	return blob, err
 }
 
-// Commit 上传加密后的快照文档并登记索引。
-func (c *Client) Commit(snapshotID, tag string, doc []byte, files int, rawSize int64) error {
+// Commit 上传加密后的快照文档并登记索引。mode 为备份模式（明文索引字段）。
+func (c *Client) Commit(snapshotID, tag string, doc []byte, files int, rawSize int64, mode string) error {
 	_, err := c.call(&wire.Control{
-		Op: "commit", SnapshotID: snapshotID, Tag: tag,
+		Op: "commit", SnapshotID: snapshotID, Tag: tag, Mode: mode,
 		DocB64: base64.StdEncoding.EncodeToString(doc), Files: files, RawSize: rawSize,
 	})
 	return err
@@ -284,6 +284,7 @@ var _ interface {
 	SaveSnapshot(s *storage.Snapshot) error
 	LoadSnapshot(id string) (*storage.Snapshot, error)
 	LatestSnapshotFor(host, source string) (*storage.Snapshot, error)
+	LatestFullSnapshotFor(host, source string) (*storage.Snapshot, error)
 	SaveImage(m *storage.ImageMeta) error
 	LoadImage(id string) (*storage.ImageMeta, error)
 } = (*RemoteRepository)(nil)
@@ -353,7 +354,7 @@ func (r *RemoteRepository) SaveSnapshot(s *storage.Snapshot) error {
 	if err := r.c.Begin(s.Tag, r.source); err != nil {
 		return err
 	}
-	return r.c.Commit(s.ID, s.Tag, doc, len(s.Files), s.Info().RawSize)
+	return r.c.Commit(s.ID, s.Tag, doc, len(s.Files), s.Info().RawSize, s.Mode)
 }
 
 // LoadSnapshot 拉取并解密一个快照。
@@ -379,6 +380,26 @@ func (r *RemoteRepository) LatestSnapshotFor(host, source string) (*storage.Snap
 		return nil, err
 	}
 	return r.decodeDoc(doc)
+}
+
+// LatestFullSnapshotFor 返回指定主机/备份源最近一次完全备份的快照
+// （累计增量基线）。索引按时间倒序，取第一个 mode=full 的条目。
+func (r *RemoteRepository) LatestFullSnapshotFor(host, source string) (*storage.Snapshot, error) {
+	entries, err := r.c.List(host, source)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.Mode != "full" {
+			continue
+		}
+		doc, err := r.c.Get(e.ID)
+		if err != nil {
+			return nil, err
+		}
+		return r.decodeDoc(doc)
+	}
+	return nil, nil
 }
 
 // SaveImage 把镜像元数据（明文 JSON）登记到服务端索引。

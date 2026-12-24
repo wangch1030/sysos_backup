@@ -29,9 +29,30 @@ type Options struct {
 	// 同一仓库以 (Host, Source) 区分备份源，各自维护增量基线。
 	Host string
 
+	// Mode 是备份模式：
+	//   - "full"（完全备份）：不用基线，读取全部文件；
+	//   - "incremental"（增量备份，缺省）：只处理相对上一个快照的变化；
+	//   - "differential"（累计增量）：只处理相对最近一次完全备份的变化；
+	//     若尚无完全备份，自动升级执行为 full 并如实记录。
+	// 三种模式的快照都是完整恢复点；物理空间靠块级去重回收，
+	// 完全备份的存储代价并不随次数线性增长。
+	Mode string
+
 	// Progress 是进度回调（可为 nil）。备份过程中按 progressInterval 节流调用，
 	// 任务结束时必定再调用一次。
 	Progress func(p Progress)
+}
+
+// normalizeMode 归一化备份模式；非法值报错。
+func normalizeMode(mode string) (string, error) {
+	switch mode {
+	case "", "incremental":
+		return "incremental", nil
+	case "full", "differential":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("backup: 未知备份模式 %q（支持 full/incremental/differential）", mode)
+	}
 }
 
 // Progress 是备份进度的累计值。
@@ -52,6 +73,9 @@ type Progress struct {
 //  4. 只写入仓库缺失的块。
 //
 // 备份端不保留任何本地缓存：变化检测所需的上一份文件清单每次都从仓库重新读取。
+//
+// 备份模式（Options.Mode）：full 完全 / incremental 增量（缺省）/ differential
+// 累计增量（相对最近一次完全备份）。无论哪种模式，每个快照都是完整恢复点。
 func Backup(repo Repository, source, tag string) (*storage.Snapshot, error) {
 	return BackupWith(repo, source, tag, Options{})
 }
@@ -83,9 +107,28 @@ func BackupWith(repo Repository, source, tag string, opts Options) (*storage.Sna
 	if host == "" {
 		host = hostname()
 	}
-	prev, err := repo.LatestSnapshotFor(host, sourceReal)
+	// 按模式选取增量基线。
+	mode, err := normalizeMode(opts.Mode)
 	if err != nil {
 		return nil, err
+	}
+	var prev *storage.Snapshot
+	switch mode {
+	case "full":
+		// 完全备份：不用基线，所有文件都读取分块。
+	case "differential":
+		prev, err = repo.LatestFullSnapshotFor(host, sourceReal)
+		if err != nil {
+			return nil, err
+		}
+		if prev == nil {
+			mode = "full" // 尚无完全备份：升级执行为 full
+		}
+	default: // incremental
+		prev, err = repo.LatestSnapshotFor(host, sourceReal)
+		if err != nil {
+			return nil, err
+		}
 	}
 	prevFiles := make(map[string]*storage.FileEntry)
 	if prev != nil {
@@ -103,6 +146,7 @@ func BackupWith(repo Repository, source, tag string, opts Options) (*storage.Sna
 			Host:    host,
 			Source:  sourceReal,
 			Tag:     tag,
+			Mode:    mode,
 		},
 	}
 

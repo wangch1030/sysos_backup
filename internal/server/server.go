@@ -529,7 +529,7 @@ func (s *Server) dispatch(sess *session, req *wire.Control) *wire.Control {
 		}
 		if err := s.index.Add(wire.IndexEntry{
 			ID: req.SnapshotID, Time: time.Now().UnixNano(),
-			Host: sess.host, Source: sess.source, Tag: req.Tag,
+			Host: sess.host, Source: sess.source, Tag: req.Tag, Mode: req.Mode,
 			Files: req.Files, RawSize: req.RawSize, Blob: digest,
 		}); err != nil {
 			return &wire.Control{OK: false, Error: err.Error()}

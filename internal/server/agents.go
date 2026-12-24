@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"sysos_backup/internal/wire"
+	"sysos_backup/storage"
 )
 
 // ---- 连接注册表 ----
@@ -260,6 +261,53 @@ func validTaskKind(k string) bool {
 	return false
 }
 
+// ---- 供控制台（webserver）复用的编排入口 ----
+
+// Agents 返回当前在线的 agent 列表。
+func (s *Server) Agents() []AgentInfo { return s.agents.snapshot() }
+
+// SubmitAgentTask 派发一条任务到指定主机的常驻 agent。
+func (s *Server) SubmitAgentTask(kind, host string, params wire.TaskMsg) (*Task, error) {
+	return s.tasks.Submit(kind, host, params)
+}
+
+// AgentTask 查询一条派发给 agent 的任务（副本）。
+func (s *Server) AgentTask(id string) (*Task, bool) { return s.tasks.Get(id) }
+
+// ServiceDir 返回服务目录（ca.pem / team.key / admin-token / hosts 所在处）。
+func (s *Server) ServiceDir() string { return s.cfg.Dir }
+
+// SnapshotIndex 返回快照索引条目（明文元数据：id/时间/主机/源/标签/模式/统计）。
+// 控制台用它展示"远程 agent 备份的恢复点"——文档本体是密文，控制台不解。
+func (s *Server) SnapshotIndex() []wire.IndexEntry { return s.index.List("", "") }
+
+// ImageMetas 返回服务端登记的全部镜像元数据（agent 镜像备份时经 image-save 登记）。
+func (s *Server) ImageMetas() []storage.ImageMeta {
+	s.images.mu.Lock()
+	defer s.images.mu.Unlock()
+	out := make([]storage.ImageMeta, 0, len(s.images.Metas))
+	for _, raw := range s.images.Metas {
+		var m storage.ImageMeta
+		if json.Unmarshal(raw, &m) == nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// ImageMeta 按 ID 查一个镜像元数据。
+func (s *Server) ImageMeta(id string) (storage.ImageMeta, bool) {
+	raw, ok := s.images.Get(id)
+	if !ok {
+		return storage.ImageMeta{}, false
+	}
+	var m storage.ImageMeta
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return storage.ImageMeta{}, false
+	}
+	return m, true
+}
+
 // ---- 管理 HTTP API ----
 
 // adminTokenPath 是管理令牌文件（首启自动生成，0600）。
@@ -324,6 +372,7 @@ func (s *Server) AdminHandler(token string) http.Handler {
 				Source   string `json:"source"`
 				Device   string `json:"device"`
 				Tag      string `json:"tag"`
+				Mode     string `json:"mode"`
 				Dest     string `json:"dest"`
 				Snapshot string `json:"snapshot_id"`
 				Image    string `json:"image_id"`
@@ -335,7 +384,8 @@ func (s *Server) AdminHandler(token string) http.Handler {
 			}
 			params := wire.TaskMsg{
 				Kind: req.Kind, Source: req.Source, Device: req.Device, Tag: req.Tag,
-				Dest: req.Dest, SnapshotID: req.Snapshot, ImageID: req.Image, ZeroFill: req.ZeroFill,
+				Mode: req.Mode, Dest: req.Dest, SnapshotID: req.Snapshot,
+				ImageID: req.Image, ZeroFill: req.ZeroFill,
 			}
 			t, err := s.tasks.Submit(req.Kind, req.Host, params)
 			if err != nil {

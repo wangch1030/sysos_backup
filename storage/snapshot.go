@@ -53,15 +53,19 @@ type BackupStats struct {
 // 每个快照都是一份完整的逻辑视图：文件树直接引用块，恢复只读取单个快照。
 // 所以"永久增量"对使用者而言等同于每次都是全量，物理空间靠块级去重回收。
 type Snapshot struct {
-	Version int         `json:"version"` // 格式版本
-	ID      string      `json:"id"`      // 形如 20261208-153012-4f3a
-	Time    int64       `json:"time"`    // UnixNano
-	Host    string      `json:"host"`
-	Source  string      `json:"source"` // 备份源绝对路径
-	Tag     string      `json:"tag,omitempty"`
-	Files   []FileEntry `json:"files"`
-	Errors  []FileError `json:"errors,omitempty"`
-	Stats   BackupStats `json:"stats"`
+	Version int    `json:"version"` // 格式版本
+	ID      string `json:"id"`      // 形如 20261208-153012-4f3a
+	Time    int64  `json:"time"`    // UnixNano
+	Host    string `json:"host"`
+	Source  string `json:"source"` // 备份源绝对路径
+	Tag     string `json:"tag,omitempty"`
+	// Mode 是本次备份实际执行的模式：full / incremental / differential。
+	// 空串为历史快照（视为 incremental）。differential（累计增量）以最近一次
+	// full 为基线；若当时没有 full 基线，会升级执行为 full 并如实记录。
+	Mode   string      `json:"mode,omitempty"`
+	Files  []FileEntry `json:"files"`
+	Errors []FileError `json:"errors,omitempty"`
+	Stats  BackupStats `json:"stats"`
 }
 
 // SnapshotInfo 列表展示用的摘要。
@@ -71,6 +75,7 @@ type SnapshotInfo struct {
 	Host       string `json:"host"`
 	Source     string `json:"source"`
 	Tag        string `json:"tag,omitempty"`
+	Mode       string `json:"mode,omitempty"`
 	Files      int    `json:"files"`
 	FileErrors int    `json:"file_errors"`
 	RawSize    int64  `json:"raw_size"` // 所有文件原始字节合计
@@ -121,6 +126,11 @@ func (s *Snapshot) Validate() error {
 	}
 	if !ValidSnapshotID(s.ID) {
 		return fmt.Errorf("storage: 非法快照 ID %q", s.ID)
+	}
+	switch s.Mode {
+	case "", "full", "incremental", "differential":
+	default:
+		return fmt.Errorf("storage: 快照 %s 含未知备份模式 %q", s.ID, s.Mode)
 	}
 	for i := range s.Files {
 		fe := &s.Files[i]

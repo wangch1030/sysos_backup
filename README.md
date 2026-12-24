@@ -37,6 +37,8 @@ go build -o sysos_backup ./cmd/sysos_backup
 
 ./sysos_backup backup /path/to/repo ~/data -tag first -pass-file ./passphrase.txt
 ./sysos_backup backup /path/to/repo ~/data -pass-file ./passphrase.txt   # 无变化时零读取零写入
+./sysos_backup backup /path/to/repo ~/data -mode full -pass-file ./passphrase.txt          # 完全备份
+./sysos_backup backup /path/to/repo ~/data -mode differential -pass-file ./passphrase.txt  # 累计增量（相对最近完全备份）
 ./sysos_backup snapshots /path/to/repo -pass-file ./passphrase.txt
 ./sysos_backup restore /path/to/repo <快照ID> ~/restore -pass-file ./passphrase.txt
 

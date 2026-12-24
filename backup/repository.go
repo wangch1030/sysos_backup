@@ -23,6 +23,9 @@ type Repository interface {
 	LoadSnapshot(id string) (*storage.Snapshot, error)
 	// LatestSnapshotFor 返回指定主机与备份源的最新快照。
 	LatestSnapshotFor(host, source string) (*storage.Snapshot, error)
+	// LatestFullSnapshotFor 返回指定主机与备份源最近一次完全备份（full）的快照
+	// （累计增量 differential 的基线）；没有时返回 (nil, nil)。
+	LatestFullSnapshotFor(host, source string) (*storage.Snapshot, error)
 }
 
 // 编译期确认本地实现满足接口。

@@ -12,6 +12,9 @@ Type=simple
 User=sysos-backup
 Group=sysos-backup
 ExecStart=/usr/local/bin/sysos_backup web serve /var/lib/sysos-backup --addr 127.0.0.1:8080
+# 需要 agent 编排（主机接入/任务派发/异机恢复）时，在 ExecStart 追加：
+#   --mtls-addr :8443 --server-dir /var/lib/sysos-backup-server
+# 并把服务目录加入 ReadWritePaths（服务目录必须与仓库目录分开）。
 Restart=on-failure
 RestartSec=3
 

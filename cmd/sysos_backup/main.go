@@ -3,7 +3,7 @@
 // 用法：
 //
 //	sysos_backup init <仓库目录> [-crypto -pass-file 口令文件]        初始化仓库（可选静态加密）
-//	sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]            执行备份（增量，只写差异块）
+//	sysos_backup backup <仓库目录> <备份源目录> [-tag 标签] [-mode 模式]  执行备份（只写差异块）
 //	sysos_backup snapshots <仓库目录>                                 列出全部恢复点
 //	sysos_backup restore <仓库目录> <快照ID> [目标目录]                恢复快照（默认 ./restore-<快照ID>）
 //	sysos_backup verify <仓库目录> [快照ID]                           校验完整性（缺省校验全部块）
@@ -22,6 +22,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -99,7 +100,8 @@ func usage() {
 
 文件备份:
   sysos_backup init <仓库目录> [-crypto -pass-file 口令文件]         初始化仓库（-crypto 启用静态加密）
-  sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]            执行备份（增量，只写差异块）
+  sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]            执行备份（只写差异块）
+                          [-mode full|incremental|differential]      完全 / 增量（缺省）/ 累计增量
   sysos_backup snapshots <仓库目录>                                 列出全部恢复点
   sysos_backup restore <仓库目录> <快照ID> [目标目录]                恢复快照（默认 ./restore-<快照ID>）
 
@@ -113,10 +115,16 @@ server/agent（多机集中备份）:
                         [--admin-addr 127.0.0.1:8081]                启用管理 API（agent 列表/任务派发）
   sysos_backup server add-host <服务目录> <主机ID> [--out 目录]      为主机签发 agent 证书（在服务端机器上执行）
   sysos_backup agent run <地址> [凭据参数] [--retry 5s]              常驻 agent：接收服务端派发的任务（断线自动重连）
-  sysos_backup remote-backup <地址> <备份源> [凭据参数]              远程备份（增量，块在本地压缩加密后上传）
+  sysos_backup remote-backup <地址> <备份源> [凭据参数]              远程备份（块在本地压缩加密后上传）
+                          [-mode full|incremental|differential]      备份模式（缺省增量）
   sysos_backup remote-restore <地址> <快照ID> <目标目录> [凭据参数]  远程恢复
   sysos_backup remote-images <地址> [主机] [备份源] [凭据参数]       列出远程恢复点
   凭据参数：--host-id H --ca F --cert F --agent-key F --repo-key F（地址也可用 --addr 指定）
+
+Web 控制台:
+  sysos_backup web serve <仓库目录> [--addr 127.0.0.1:8080]          控制台（总览/快照/镜像/任务/调度/主机）
+        [--mtls-addr :8443 --server-dir 服务目录]                    同进程启用 agent 接入与任务编排
+                                                                     （主机页可签发凭据并下载 agent 接入包）
 
 通用:
   sysos_backup verify <仓库目录> [快照ID]                           校验完整性（缺省校验全部块）
@@ -259,12 +267,13 @@ func cmdInit(args []string) error {
 func cmdBackup(args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
 	tag := fs.String("tag", "", "备份标签（可选）")
+	mode := fs.String("mode", "incremental", "备份模式: full 完全 / incremental 增量 / differential 累计增量")
 	cred := addCredFlags(fs)
 	if err := parseCmdLine(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 2 {
-		return fmt.Errorf("用法: sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]")
+		return fmt.Errorf("用法: sysos_backup backup <仓库目录> <备份源目录> [-tag 标签] [-mode full|incremental|differential]")
 	}
 	repo, err := cred.open(fs.Arg(0))
 	if err != nil {
@@ -275,7 +284,7 @@ func cmdBackup(args []string) error {
 	// 长任务每 5 秒向 stderr 报一次进度；结束时的那次回调不打印，后面有汇总。
 	start := time.Now()
 	var lastPrint = start
-	opts := backup.Options{Progress: func(p backup.Progress) {
+	opts := backup.Options{Mode: *mode, Progress: func(p backup.Progress) {
 		if p.Current == "" || time.Since(lastPrint) < 5*time.Second {
 			return
 		}
@@ -288,7 +297,7 @@ func cmdBackup(args []string) error {
 		return err
 	}
 	s := snap.Stats
-	fmt.Printf("备份完成 快照ID=%s 耗时=%s\n", snap.ID, time.Since(start).Round(time.Millisecond))
+	fmt.Printf("备份完成 快照ID=%s 模式=%s 耗时=%s\n", snap.ID, modeLabel(snap.Mode), time.Since(start).Round(time.Millisecond))
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "  文件总数\t%d（未变化 %d / 有变化 %d / 跳过 %d / 读取失败 %d）\n",
 		s.FilesScanned, s.FilesUnchanged, s.FilesChanged, s.FilesSkipped, s.FilesErrored)
@@ -334,10 +343,10 @@ func cmdSnapshots(args []string) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "快照ID\t时间\t主机\t标签\t文件数\t读取失败\t原始大小")
+	fmt.Fprintln(w, "快照ID\t时间\t主机\t模式\t标签\t文件数\t读取失败\t原始大小")
 	for _, s := range list {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
-			s.ID, time.Unix(0, s.Time).Format("2006-01-02 15:04:05"), s.Host, s.Tag, s.Files, s.FileErrors, human(s.RawSize))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
+			s.ID, time.Unix(0, s.Time).Format("2006-01-02 15:04:05"), s.Host, modeLabel(s.Mode), s.Tag, s.Files, s.FileErrors, human(s.RawSize))
 	}
 	w.Flush()
 	return nil
@@ -800,6 +809,7 @@ func cmdServer(args []string) error {
 func cmdRemoteBackup(args []string) error {
 	fs := flag.NewFlagSet("remote-backup", flag.ExitOnError)
 	tag := fs.String("tag", "", "备份标签（可选）")
+	mode := fs.String("mode", "incremental", "备份模式: full 完全 / incremental 增量 / differential 累计增量")
 	r := &remoteFlags{}
 	addRemoteFlags(fs, r)
 	addr := fs.String("addr", "", "服务端地址 host:port（缺省取第一个位置参数）")
@@ -830,12 +840,24 @@ func cmdRemoteBackup(args []string) error {
 	}
 	fmt.Printf("开始远程备份 %s -> %s（%s）\n", positional[0], r.addr, hostID)
 	start := time.Now()
-	snap, err := backup.BackupWith(repo, positional[0], *tag, backup.Options{Host: hostID})
+	snap, err := backup.BackupWith(repo, positional[0], *tag, backup.Options{Host: hostID, Mode: *mode})
 	if err != nil {
 		return err
 	}
 	printBackupSummary(snap, start)
 	return nil
+}
+
+// modeLabel 把备份模式映射为展示文本。
+func modeLabel(mode string) string {
+	switch mode {
+	case "full":
+		return "完全备份"
+	case "differential":
+		return "累计增量"
+	default:
+		return "增量备份"
+	}
 }
 
 func cmdRemoteRestore(args []string) error {
@@ -926,7 +948,7 @@ func cmdRemoteImages(args []string) error {
 // printBackupSummary 打印备份汇总（本地与远程共用）。
 func printBackupSummary(snap *storage.Snapshot, start time.Time) {
 	s := snap.Stats
-	fmt.Printf("备份完成 快照ID=%s 耗时=%s\n", snap.ID, time.Since(start).Round(time.Millisecond))
+	fmt.Printf("备份完成 快照ID=%s 模式=%s 耗时=%s\n", snap.ID, modeLabel(snap.Mode), time.Since(start).Round(time.Millisecond))
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "  文件总数\t%d（未变化 %d / 有变化 %d / 跳过 %d / 读取失败 %d）\n",
 		s.FilesScanned, s.FilesUnchanged, s.FilesChanged, s.FilesSkipped, s.FilesErrored)
@@ -951,14 +973,13 @@ func cmdWeb(args []string) error {
 	fs := flag.NewFlagSet("web", flag.ExitOnError)
 	addr := fs.String("addr", ":8080", "监听地址")
 	passFile := fs.String("password-file", "", "控制台口令文件（缺省使用 <仓库目录>/web-password，不存在则生成）")
+	mtlsAddr := fs.String("mtls-addr", "", "内置 agent 接入服务监听地址（如 :8443；空=不启用）")
+	serverDir := fs.String("server-dir", "", "agent 接入服务目录（CA/证书/团队密钥/索引；启用 --mtls-addr 时必填）")
 	if err := parseCmdLine(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("用法: sysos_backup web serve <仓库目录> [--addr :8080] [--password-file 文件]")
-	}
-	if fs.Arg(0) != "serve" && fs.NArg() >= 1 && fs.Arg(0) != "serve" {
-		// 允许省略 serve：`web <仓库目录>`
+		return fmt.Errorf("用法: sysos_backup web serve <仓库目录> [--addr :8080] [--mtls-addr :8443 --server-dir 目录]")
 	}
 	dir := fs.Arg(0)
 	if dir == "serve" {
@@ -967,7 +988,30 @@ func cmdWeb(args []string) error {
 		}
 		dir = fs.Arg(1)
 	}
-	srv, err := webserver.New(webserver.Config{RepoDir: dir, Addr: *addr, PasswordFile: *passFile})
+	// 内置 mTLS 服务（agent 编排）：与控制台同进程，目录必须独立
+	// （仓库与 blobstore 都在 data/ 下存块，编码不同，不能混用）。
+	var agentSrv *server.Server
+	if *mtlsAddr != "" {
+		if *serverDir == "" {
+			return fmt.Errorf("启用 --mtls-addr 时必须用 --server-dir 指定 agent 服务目录（与仓库目录分开）")
+		}
+		asrv, err := server.New(server.Config{Dir: *serverDir, HostName: "localhost"})
+		if err != nil {
+			return err
+		}
+		mlLn, err := net.Listen("tcp", *mtlsAddr)
+		if err != nil {
+			return err
+		}
+		agentSrv = asrv
+		go agentSrv.Serve(mlLn)
+		fmt.Printf("agent 接入服务启动: %s（服务目录 %s）\n", *mtlsAddr, *serverDir)
+		fmt.Println("在控制台「主机」页签发凭据并下载 agent 接入包；团队密钥位于服务目录 team.key（首次接入自动生成，请离线保存）。")
+	}
+	srv, err := webserver.New(webserver.Config{
+		RepoDir: dir, Addr: *addr, PasswordFile: *passFile,
+		AgentServer: agentSrv, MTLSAddr: *mtlsAddr,
+	})
 	if err != nil {
 		return err
 	}

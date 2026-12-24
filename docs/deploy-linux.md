@@ -26,11 +26,11 @@
 - 也可以不用守护模式：客户端用 systemd timer 定时自跑 `remote-backup`
   （见 §5 模式二）。
 
-**目录约定**：`web serve` 的仓库目录与 `server run` 的服务目录**必须分开**
-（两者都在 `data/` 下存块，但编码不同：前者是本地引擎的压缩加密块，
-后者是 agent 上传的不透明密文）。建议 `/var/lib/sysos-backup`（控制台仓库）
-与 `/var/lib/sysos-backup-server`（mTLS 服务）。控制台与 mTLS 服务的
-一体化是后续里程碑。
+**目录约定**：仓库目录与 agent 服务目录**必须分开**（两者都在 `data/`
+下存块，但编码不同：前者是本地引擎的压缩加密块，后者是 agent 上传的
+不透明密文）。建议 `/var/lib/sysos-backup`（控制台仓库）与
+`/var/lib/sysos-backup-server`（mTLS 服务）。控制台可用 `--mtls-addr`
+`--server-dir` 在同进程承载两者，目录仍须独立。
 
 ## 2. 系统要求
 
@@ -107,11 +107,16 @@ server {
 ### 5.3 模式一：常驻 agent
 
 ```bash
-# 服务端：mTLS 接入 + 任务编排 + 管理 API（独立于 web serve 的仓库目录）
+# 服务端（推荐）：控制台同进程启用 mTLS 接入 + 任务编排
+sysos_backup web serve /var/lib/sysos-backup --addr 127.0.0.1:8080 \
+    --mtls-addr :8443 --server-dir /var/lib/sysos-backup-server
+# 之后在控制台「主机」页签发凭据、下载 agent 接入包与程序，无需命令行 add-host。
+
+# 或者：控制台与 mTLS 服务分开跑（服务目录仍须独立）
 sysos_backup server run /var/lib/sysos-backup-server --addr :8443 --admin-addr 127.0.0.1:8081
 
-# 被备份主机：守护进程（单元里的主机名 %h 须与证书 CN 一致）
-sudo cp deploy/systemd/sysos-backup-agentd.service /etc/systemd/system/
+# 被备份主机：安装接入包（解压后放入程序，root 执行）
+sudo ./install-agent.sh          # 或手动部署 deploy/systemd/sysos-backup-agentd.service
 sudo systemctl enable --now sysos-backup-agentd
 ```
 

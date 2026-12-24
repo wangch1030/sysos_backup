@@ -75,7 +75,7 @@ func execute(c *agentclient.Client, hostID string, key []byte, task *wire.TaskMs
 		if err != nil {
 			return err
 		}
-		opts := backup.Options{Host: hostID, Progress: func(p backup.Progress) {
+		opts := backup.Options{Host: hostID, Mode: task.Mode, Progress: func(p backup.Progress) {
 			progress(-1, fmt.Sprintf("已扫描 %d 个文件，读取 %d 字节", p.FilesScanned, p.BytesScanned))
 		}}
 		snap, err := backup.BackupWith(repo, task.Source, task.Tag, opts)
