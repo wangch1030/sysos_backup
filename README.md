@@ -1,0 +1,113 @@
+# sysos_backup
+
+[English](#english) | 简体中文
+
+sysos_backup 是一个用 Go 编写的内容寻址（content-addressed）备份引擎：
+把目录备份到自动去重、压缩的仓库，按时间点完整恢复，无需任何常驻缓存。
+
+- **永久增量**：备份只读文件元数据，未变化的文件零读取；有变化的文件用
+  内容定义分块（CDC）切块，只写入仓库缺失的块。
+- **整机镜像备份**：整块磁盘的块级镜像，解析 GPT/MBR 只采集分区结构区与
+  分区数据，跳过未分区空隙与全零块；内置 ext4/NTFS 位图采集器，进一步跳过
+  分区内未分配的簇（含已删除文件的残留）——500G 盘只用 100G 的场景，采集
+  与落盘都只针对有效数据；恢复默认 thin 写入，只回写有效块。
+- **自动去重 + 压缩**：块级全局去重，zstd 压缩，块级校验（SHA-256）。
+- **静态加密（可选）**：`init -crypto` 一条命令启用。AES-256-GCM，数据与
+  快照元数据（含路径、权限）落盘前全部加密；口令经 scrypt 解锁仓库密钥
+  （repokey 模式），密钥可导出离线保管；去重在加密仓库上照常工作。
+- **多机集中备份（server/agent）**：一台服务端集中存储，多台客户机经 mTLS
+  接入；块与快照在客户端本地加密后上传，服务端只见密文与索引（E2E）。
+- **安全恢复**：恢复点即完整视图，恢复时逐块校验完整性；路径越界防护、
+  符号链接/目录联接防写穿，被篡改的快照元数据会被拒绝。
+- **数据可靠**：写入全部原子落盘（临时文件 + fsync + rename），断电不会
+  产生半截文件；`verify` 可随时校验仓库或单个恢复点的完整性。
+- **纯 Go、无 cgo**：单一二进制，Windows / Linux / macOS / BSD 交叉编译友好。
+
+## 快速开始
+
+```bash
+go build -o sysos_backup ./cmd/sysos_backup
+
+# 明文仓库
+./sysos_backup init /path/to/repo
+# 或静态加密仓库（数据与元数据加密，口令丢失即数据不可恢复）
+./sysos_backup init /path/to/repo -crypto -pass-file ./passphrase.txt
+
+./sysos_backup backup /path/to/repo ~/data -tag first -pass-file ./passphrase.txt
+./sysos_backup backup /path/to/repo ~/data -pass-file ./passphrase.txt   # 无变化时零读取零写入
+./sysos_backup snapshots /path/to/repo -pass-file ./passphrase.txt
+./sysos_backup restore /path/to/repo <快照ID> ~/restore -pass-file ./passphrase.txt
+
+# 整机镜像备份（块级，跳过未分区空隙与零块）
+./sysos_backup image-backup /path/to/repo /dev/sda -tag weekly -pass-file ./passphrase.txt   # Windows: \\.\PhysicalDrive1
+./sysos_backup images /path/to/repo -pass-file ./passphrase.txt
+./sysos_backup image-restore /path/to/repo <镜像ID> /dev/sda -pass-file ./passphrase.txt
+
+./sysos_backup verify /path/to/repo -pass-file ./passphrase.txt
+./sysos_backup stats /path/to/repo -pass-file ./passphrase.txt
+./sysos_backup key-export /path/to/repo -pass-file ./passphrase.txt -out key.txt  # 密钥离线保管
+```
+
+运行测试：
+
+```bash
+go test ./...
+```
+
+## 工作原理
+
+```
+扫描(路径+大小+修改时间)
+ ├─ 未变化文件 → 复用上一份快照的块清单（零读取、零传输）
+ └─ 变化文件 → CDC 分块 → 逐块:
+      ├─ 全零块 → 只记指纹，不存储
+      ├─ 指纹已存在 → 复用（去重）
+      └─ 新块 → zstd 压缩 → 原子落盘
+→ 写快照元数据（文件树 → 块清单 + 统计）
+```
+
+存储格式、分块参数与安全设计的详细说明见 [docs/design.md](docs/design.md)。
+
+## Roadmap
+
+- [x] 存储引擎（CDC 去重 + zstd + 校验）与文件备份/恢复闭环
+- [x] 静态加密（AES-256-GCM，数据与元数据落盘前加密，密钥可离线导出）
+- [x] 块级镜像备份（GPT/MBR 感知、跳过未分区空隙与零块、thin 恢复）
+- [x] 位图采集器（ext4 位图 / NTFS $Bitmap，跳过分区内未分配簇；失败自动退化）
+- [ ] 镜像一致性快照（Windows VSS / Linux LVM）
+- [ ] 裸机恢复介质（WinPE / Linux ISO）与引导修复
+- [x] server / agent 拆分（mTLS + 帧协议，E2E 加密，服务端只存密文与索引）
+- [ ] 定时策略与调度、通知
+- [ ] pack 打包 + 垃圾回收 + 快照删除
+- [ ] 不可变存储（append-only）与恢复验证
+- [ ] Web 控制台
+
+欢迎通过 issue 讨论与贡献，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## License
+
+本项目以 [Apache License 2.0](LICENSE) 发布。第三方组件的许可信息见
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+---
+
+<a name="english"></a>
+## English
+
+sysos_backup is a content-addressed backup engine written in Go. It backs up
+directories into a deduplicating, compressed repository and restores them
+point-in-time, with no resident client-side cache.
+
+- **Forever incremental**: unchanged files are detected by metadata and never
+  re-read; changed files are split with content-defined chunking (CDC) and only
+  missing chunks are written.
+- **Deduplication + compression**: global chunk-level dedup, zstd compression,
+  SHA-256 verification on every read.
+- **Safe restores**: snapshots are complete logical views with integrity checks;
+  path-escape protection, symlink/junction traversal protection, and validation
+  of untrusted snapshot metadata.
+- **Reliability**: all writes are atomic (temp file + fsync + rename); `verify`
+  checks the whole repository or a single snapshot on demand.
+- **Pure Go**: single binary, no cgo, cross-compiles to Windows / Linux / macOS / BSD.
+
+See [docs/design.md](docs/design.md) for the storage format and design details.

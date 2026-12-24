@@ -1,0 +1,926 @@
+// bakup 是文件备份的命令行工具：把目录备份到内容寻址仓库，并从中恢复。
+//
+// 用法：
+//
+//	sysos_backup init <仓库目录> [-crypto -pass-file 口令文件]        初始化仓库（可选静态加密）
+//	sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]            执行备份（增量，只写差异块）
+//	sysos_backup snapshots <仓库目录>                                 列出全部恢复点
+//	sysos_backup restore <仓库目录> <快照ID> [目标目录]                恢复快照（默认 ./restore-<快照ID>）
+//	sysos_backup verify <仓库目录> [快照ID]                           校验完整性（缺省校验全部块）
+//	sysos_backup stats <仓库目录>                                     仓库统计（块数/落盘占用）
+//	sysos_backup key-export <仓库目录> [-out 文件]                    导出仓库密钥（离线保管）
+//
+// 加密仓库的所有命令都可用 -pass-file <口令文件> 或 -key-file <密钥文件> 提供凭据。
+package main
+
+import (
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"sysos_backup/backup"
+	"sysos_backup/image"
+	"sysos_backup/internal/agentclient"
+	"sysos_backup/internal/server"
+	"sysos_backup/internal/version"
+	"sysos_backup/storage"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "init":
+		err = cmdInit(os.Args[2:])
+	case "backup":
+		err = cmdBackup(os.Args[2:])
+	case "snapshots":
+		err = cmdSnapshots(os.Args[2:])
+	case "restore":
+		err = cmdRestore(os.Args[2:])
+	case "image-backup":
+		err = cmdImageBackup(os.Args[2:])
+	case "images":
+		err = cmdImages(os.Args[2:])
+	case "image-restore":
+		err = cmdImageRestore(os.Args[2:])
+	case "verify":
+		err = cmdVerify(os.Args[2:])
+	case "stats":
+		err = cmdStats(os.Args[2:])
+	case "key-export":
+		err = cmdKeyExport(os.Args[2:])
+	case "server":
+		err = cmdServer(os.Args[2:])
+	case "remote-backup":
+		err = cmdRemoteBackup(os.Args[2:])
+	case "remote-restore":
+		err = cmdRemoteRestore(os.Args[2:])
+	case "remote-images":
+		err = cmdRemoteImages(os.Args[2:])
+	case "version":
+		fmt.Println("sysos_backup", version.Version, version.Commit)
+	case "help", "-h", "--help":
+		usage()
+	default:
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Print(`sysos_backup —— 文件与整机（块级镜像）备份命令行工具
+
+文件备份:
+  sysos_backup init <仓库目录> [-crypto -pass-file 口令文件]         初始化仓库（-crypto 启用静态加密）
+  sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]            执行备份（增量，只写差异块）
+  sysos_backup snapshots <仓库目录>                                 列出全部恢复点
+  sysos_backup restore <仓库目录> <快照ID> [目标目录]                恢复快照（默认 ./restore-<快照ID>）
+
+整机镜像备份（块级，跳过未分区空隙与零块）:
+  sysos_backup image-backup <仓库目录> <磁盘|镜像文件> [-tag 标签]    镜像备份整块磁盘
+  sysos_backup images <仓库目录>                                    列出全部镜像恢复点
+  sysos_backup image-restore <仓库目录> <镜像ID> <磁盘|文件> [-zero-fill]  恢复镜像（默认 thin 写入）
+
+server/agent（多机集中备份）:
+  sysos_backup server run <服务目录> [--addr :8443] [--allow h1,h2]  启动备份服务端（首启自动生成 CA/证书）
+  sysos_backup server add-host <服务目录> <主机ID> [--out 目录]      为主机签发 agent 证书（在服务端机器上执行）
+  sysos_backup remote-backup <地址> <备份源> [凭据参数]              远程备份（增量，块在本地压缩加密后上传）
+  sysos_backup remote-restore <地址> <快照ID> <目标目录> [凭据参数]  远程恢复
+  sysos_backup remote-images <地址> [主机] [备份源] [凭据参数]       列出远程恢复点
+  凭据参数：--host-id H --ca F --cert F --agent-key F --repo-key F（地址也可用 --addr 指定）
+
+通用:
+  sysos_backup verify <仓库目录> [快照ID]                           校验完整性（缺省校验全部块）
+  sysos_backup stats <仓库目录>                                     仓库统计
+  sysos_backup key-export <仓库目录> [-out 文件]                    导出仓库密钥（hex，务必离线保管）
+  sysos_backup version                                              显示版本
+
+加密仓库的命令（除 init 外）用 -pass-file <口令文件> 或 -key-file <密钥文件> 提供凭据；
+两者只能取其一。口令文件即口令文本本身（去除首尾空白），密钥文件是 sysos_backup key-export
+输出的 hex 文本。
+`)
+}
+
+// parseCmdLine 解析命令行，允许选项写在位置参数之后（如 `verify <仓库> -pass-file F`）。
+// Go 的 flag 包在第一个位置参数处即停止解析，直接用它会把后面的选项
+// 当成位置参数静默忽略；这里把选项片段移到最前、位置参数放最后再交给 flag 包。
+func parseCmdLine(fs *flag.FlagSet, args []string) error {
+	isBool := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			isBool[f.Name] = true
+		}
+	})
+	var ordered, positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--": // 终止符：其后全部视为位置参数
+			positional = append(positional, args[i+1:]...)
+			i = len(args)
+		case !strings.HasPrefix(a, "-") || a == "-" || strings.Contains(a, "="):
+			if strings.HasPrefix(a, "-") && strings.Contains(a, "=") {
+				ordered = append(ordered, a) // -flag=value 形式
+			} else {
+				positional = append(positional, a)
+			}
+		case isBool[strings.TrimLeft(a, "-")]:
+			ordered = append(ordered, a) // 布尔开关，不取下个参数
+		default: // 取值选项：连同它的值一起前移
+			ordered = append(ordered, a)
+			if i+1 < len(args) {
+				i++
+				ordered = append(ordered, args[i])
+			}
+		}
+	}
+	return fs.Parse(append(ordered, positional...))
+}
+
+// credFlags 承载 -pass-file / -key-file，并提供打开仓库的辅助方法。
+type credFlags struct {
+	passFile *string
+	keyFile  *string
+}
+
+func addCredFlags(fs *flag.FlagSet) *credFlags {
+	c := &credFlags{
+		passFile: fs.String("pass-file", "", "口令文件（内容即口令，去除首尾空白）"),
+		keyFile:  fs.String("key-file", "", "密钥文件（sysos_backup key-export 输出的 hex 文本）"),
+	}
+	return c
+}
+
+// credential 构造凭据；未提供任何文件时返回 (nil, nil)。
+func (c *credFlags) credential() (*storage.Credential, error) {
+	if *c.passFile != "" && *c.keyFile != "" {
+		return nil, fmt.Errorf("-pass-file 与 -key-file 只能提供其一")
+	}
+	switch {
+	case *c.keyFile != "":
+		b, err := os.ReadFile(*c.keyFile)
+		if err != nil {
+			return nil, err
+		}
+		return storage.NewCredentialKey(strings.TrimSpace(string(b)))
+	case *c.passFile != "":
+		b, err := os.ReadFile(*c.passFile)
+		if err != nil {
+			return nil, err
+		}
+		return storage.NewCredentialPassphrase(strings.TrimSpace(string(b)))
+	default:
+		return nil, nil
+	}
+}
+
+// open 打开仓库，按需解锁。
+func (c *credFlags) open(root string) (*storage.Repo, error) {
+	cred, err := c.credential()
+	if err != nil {
+		return nil, err
+	}
+	if cred == nil {
+		return storage.Open(root)
+	}
+	return storage.OpenWithCredential(root, cred)
+}
+
+func fatalIf(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	crypto := fs.Bool("crypto", false, "启用静态加密（数据与快照元数据落盘前加密）")
+	passFile := fs.String("pass-file", "", "口令文件（-crypto 时必填）")
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup init <仓库目录> [-crypto -pass-file 口令文件]")
+	}
+	if *crypto {
+		if *passFile == "" {
+			return fmt.Errorf("启用 -crypto 时必须提供 -pass-file（口令丢失即数据不可恢复）")
+		}
+		b, err := os.ReadFile(*passFile)
+		if err != nil {
+			return err
+		}
+		repo, err := storage.InitEncrypted(fs.Arg(0), strings.TrimSpace(string(b)))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("加密仓库已初始化: %s\n", repo.Root())
+		fmt.Println("务必离线保管口令，并用 `sysos_backup key-export` 导出密钥至少两份异地保存：口令与密钥任一丢失，数据将无法恢复。")
+		return nil
+	}
+	repo, err := storage.Init(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("仓库已初始化: %s\n", repo.Root())
+	return nil
+}
+
+func cmdBackup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	tag := fs.String("tag", "", "备份标签（可选）")
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("用法: sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("开始备份 %s -> %s\n", fs.Arg(1), repo.Root())
+
+	// 长任务每 5 秒向 stderr 报一次进度；结束时的那次回调不打印，后面有汇总。
+	start := time.Now()
+	var lastPrint = start
+	opts := backup.Options{Progress: func(p backup.Progress) {
+		if p.Current == "" || time.Since(lastPrint) < 5*time.Second {
+			return
+		}
+		lastPrint = time.Now()
+		fmt.Fprintf(os.Stderr, "  进度: 已扫描 %d 个文件，读取 %s，新写入 %s，当前 %s\n",
+			p.FilesScanned, human(p.BytesScanned), human(p.BytesUploaded), p.Current)
+	}}
+	snap, err := backup.BackupWith(repo, fs.Arg(1), *tag, opts)
+	if err != nil {
+		return err
+	}
+	s := snap.Stats
+	fmt.Printf("备份完成 快照ID=%s 耗时=%s\n", snap.ID, time.Since(start).Round(time.Millisecond))
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintf(w, "  文件总数\t%d（未变化 %d / 有变化 %d / 跳过 %d / 读取失败 %d）\n",
+		s.FilesScanned, s.FilesUnchanged, s.FilesChanged, s.FilesSkipped, s.FilesErrored)
+	fmt.Fprintf(w, "  数据块\t新增 %d / 复用 %d（零块 %s 未存储）\n", s.ChunksNew, s.ChunksReused, human(s.ZeroBytes))
+	fmt.Fprintf(w, "  写入量\t%s（去重节省 %s）\n", human(s.BytesUploaded), human(s.BytesDedupSaved))
+	fmt.Fprintf(w, "  实际落盘\t%s（压缩前 %s）\n", human(s.BytesStored), human(s.BytesUploaded))
+	w.Flush()
+
+	if len(snap.Errors) > 0 {
+		// 这些文件在刚生成的恢复点里是缺失的，必须让使用者看见。
+		fmt.Fprintf(os.Stderr, "\n警告: 有 %d 个条目未能备份，它们不包含在本次恢复点中:\n", len(snap.Errors))
+		const maxShown = 20
+		for i, e := range snap.Errors {
+			if i == maxShown {
+				fmt.Fprintf(os.Stderr, "  …… 其余 %d 条略\n", len(snap.Errors)-maxShown)
+				break
+			}
+			fmt.Fprintf(os.Stderr, "  - %s: %s\n", e.Path, e.Err)
+		}
+	}
+	return nil
+}
+
+func cmdSnapshots(args []string) error {
+	fs := flag.NewFlagSet("snapshots", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup snapshots <仓库目录>")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	list, err := repo.ListSnapshots()
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Println("（仓库为空，尚无恢复点）")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "快照ID\t时间\t主机\t标签\t文件数\t读取失败\t原始大小")
+	for _, s := range list {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
+			s.ID, time.Unix(0, s.Time).Format("2006-01-02 15:04:05"), s.Host, s.Tag, s.Files, s.FileErrors, human(s.RawSize))
+	}
+	w.Flush()
+	return nil
+}
+
+func cmdRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("用法: sysos_backup restore <仓库目录> <快照ID> [目标目录]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	dest := ""
+	if fs.NArg() >= 3 {
+		dest = fs.Arg(2)
+	}
+	if dest == "" {
+		dest = filepath.Join(".", "restore-"+fs.Arg(1))
+	}
+	start := time.Now()
+	files, bytes, err := backup.Restore(repo, fs.Arg(1), dest)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("恢复完成 %d 个文件（%s）到 %s，耗时 %s\n", files, human(bytes), dest, time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// cmdImageBackup 整机镜像备份。
+func cmdImageBackup(args []string) error {
+	fs := flag.NewFlagSet("image-backup", flag.ExitOnError)
+	tag := fs.String("tag", "", "镜像标签（可选）")
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("用法: sysos_backup image-backup <仓库目录> <磁盘|镜像文件> [-tag 标签]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("开始镜像备份 %s -> %s\n", fs.Arg(1), repo.Root())
+
+	start := time.Now()
+	var lastPrint = start
+	opts := image.Options{Progress: func(p image.Progress) {
+		if time.Since(lastPrint) < 5*time.Second {
+			return
+		}
+		lastPrint = time.Now()
+		fmt.Fprintf(os.Stderr, "  进度: 已读取 %s，新写入 %s\n", human(p.BytesRead), human(p.BytesUploaded))
+	}}
+	meta, err := image.Backup(repo, fs.Arg(1), *tag, opts)
+	if err != nil {
+		return err
+	}
+	s := meta.Stats
+	fmt.Printf("镜像备份完成 镜像ID=%s 耗时=%s\n", meta.ID, time.Since(start).Round(time.Millisecond))
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	layout := meta.Layout
+	fmt.Fprintf(w, "  磁盘\t%s（扇区 %d B，布局 %s）\n", human(meta.DiskSize), meta.SectorSize, layout.Style)
+	for _, p := range layout.Partitions {
+		col := ""
+		if p.Collector != "" {
+			col = "（" + p.Collector + "）"
+		}
+		fmt.Fprintf(w, "    分区 %d\t[%s, %s) %s%s%s\n", p.Index, human(p.StartByte), human(p.EndByte), p.Type, extMark(p.Extended), col)
+	}
+	if layout.FullDiskScan {
+		fmt.Fprintf(w, "  布局\t不可靠（无表/扩展 MBR/损坏），已退化为全盘扫描\n")
+	}
+	fmt.Fprintf(w, "  采集\t读取 %s / 跳过空隙 %s / 跳过空闲簇 %s / 零块 %s\n",
+		human(s.BytesRead), human(s.SkippedGapBytes), human(s.SkippedFreeBytes), human(s.ZeroBytes))
+	fmt.Fprintf(w, "  数据块\t新增 %d / 复用 %d\n", s.ChunksNew, s.ChunksReused)
+	fmt.Fprintf(w, "  写入量\t%s（去重节省 %s）\n", human(s.BytesUploaded), human(s.BytesDedupSaved))
+	fmt.Fprintf(w, "  实际落盘\t%s（压缩前 %s）\n", human(s.BytesStored), human(s.BytesUploaded))
+	w.Flush()
+	for _, n := range meta.Notes {
+		fmt.Fprintln(os.Stderr, "  注记:", n)
+	}
+	return nil
+}
+
+func extMark(extended bool) string {
+	if extended {
+		return "（扩展，随全盘扫描采集）"
+	}
+	return ""
+}
+
+// cmdImages 列出镜像恢复点。
+func cmdImages(args []string) error {
+	fs := flag.NewFlagSet("images", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup images <仓库目录>")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	list, err := repo.ListImages()
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Println("（仓库中尚无镜像恢复点）")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "镜像ID\t时间\t主机\t标签\t磁盘\t布局\t有效数据")
+	for _, m := range list {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			m.ID, time.Unix(0, m.Time).Format("2006-01-02 15:04:05"), m.Host, m.Tag,
+			human(m.DiskSize), m.Layout.Style, human(m.ImageExtentsBytes()))
+	}
+	w.Flush()
+	return nil
+}
+
+// cmdImageRestore 恢复镜像到磁盘/文件。
+func cmdImageRestore(args []string) error {
+	fs := flag.NewFlagSet("image-restore", flag.ExitOnError)
+	zeroFill := fs.Bool("zero-fill", false, "显式清零分区内未存储区域（默认 thin 写入）")
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 3 {
+		return fmt.Errorf("用法: sysos_backup image-restore <仓库目录> <镜像ID> <磁盘|文件> [-zero-fill]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("开始镜像恢复 %s -> %s\n", fs.Arg(1), fs.Arg(2))
+	start := time.Now()
+	written, err := image.Restore(repo, fs.Arg(1), fs.Arg(2), image.RestoreOptions{ZeroFill: *zeroFill})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("镜像恢复完成 写入 %s 到 %s，耗时 %s\n", human(written), fs.Arg(2), time.Since(start).Round(time.Millisecond))
+	fmt.Println("提示：恢复出的是磁盘字节与分区结构，确认\"能启动\"请按裸机恢复清单处理引导（BCD/GRUB）。")
+	return nil
+}
+
+func cmdVerify(args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup verify <仓库目录> [快照ID]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	var res *storage.VerifyResult
+	if fs.NArg() >= 2 {
+		res, err = repo.VerifySnapshot(fs.Arg(1))
+	} else {
+		res, err = repo.VerifyAll()
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Printf("校验完成: 检查 %d 块，缺失 %d，损坏 %d\n", res.Checked, res.Missing, res.Corrupt)
+	const maxShown = 20
+	for i, d := range res.Details {
+		if i == maxShown {
+			fmt.Printf("  …… 其余 %d 条略\n", len(res.Details)-maxShown)
+			break
+		}
+		fmt.Println("  -", d)
+	}
+	if !res.OK() {
+		os.Exit(1)
+	}
+	return nil
+}
+
+func cmdStats(args []string) error {
+	fs := flag.NewFlagSet("stats", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup stats <仓库目录>")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	st, err := repo.Stats()
+	if err != nil {
+		return err
+	}
+	list, err := repo.ListSnapshots()
+	if err != nil {
+		return err
+	}
+	var raw int64
+	for _, s := range list {
+		raw += s.RawSize
+	}
+	fmt.Printf("仓库: %s", repo.Root())
+	if repo.Encrypted() {
+		fmt.Print("（已启用静态加密）")
+	}
+	fmt.Println()
+	fmt.Printf("  块数: %d，落盘占用: %s\n", st.Chunks, human(st.DiskBytes))
+	if st.TempFiles > 0 {
+		fmt.Printf("  残留临时文件: %d 个，占用 %s（写入中断遗留，未被任何快照引用）\n", st.TempFiles, human(st.TempBytes))
+	}
+	fmt.Printf("  恢复点: %d 个，逻辑数据量: %s\n", len(list), human(raw))
+	if st.DiskBytes > 0 && raw > st.DiskBytes {
+		fmt.Printf("  综合缩减比: %.1f : 1\n", float64(raw)/float64(st.DiskBytes))
+	}
+	return nil
+}
+
+// remoteFlags 承载远程命令的公共凭据。
+type remoteFlags struct {
+	addr     string
+	caFile   *string
+	certFile *string
+	keyFile  *string
+	repoKey  *string
+	hostID   *string
+}
+
+func addRemoteFlags(fs *flag.FlagSet, r *remoteFlags) {
+	r.caFile = fs.String("ca", "", "服务端 CA 证书（PEM）")
+	r.certFile = fs.String("cert", "", "本机 agent 证书（PEM）")
+	r.keyFile = fs.String("agent-key", "", "本机 agent 私钥（PEM）")
+	r.repoKey = fs.String("repo-key", "", "仓库密钥文件（hex，服务端管理端导出）")
+	r.hostID = fs.String("host-id", "", "本机标识（须与 agent 证书 CN 一致；缺省取主机名）")
+}
+
+// dialAgent 按凭据拨号到服务端，返回客户端、主机标识与仓库密钥。
+func (r *remoteFlags) dialAgent() (*agentclient.Client, string, []byte, error) {
+	if r.caFile == nil || r.certFile == nil || r.keyFile == nil || r.repoKey == nil {
+		return nil, "", nil, fmt.Errorf("远程命令需要 --ca/--cert/--agent-key/--repo-key")
+	}
+	caPEM, err := os.ReadFile(*r.caFile)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	certPEM, err := os.ReadFile(*r.certFile)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	keyPEM, err := os.ReadFile(*r.keyFile)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	keyHex, err := os.ReadFile(*r.repoKey)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(string(keyHex)))
+	if err != nil || len(key) != storage.KeyLen {
+		return nil, "", nil, fmt.Errorf("仓库密钥须为 %d 字节 hex（sysos_backup key-export 的输出）", storage.KeyLen)
+	}
+	hostID := ""
+	if r.hostID != nil {
+		hostID = *r.hostID
+	}
+	if hostID == "" {
+		// 缺省从本机 agent 证书的 CN 取主机标识（与签发时一致，避免手滑）
+		if block, _ := pem.Decode(certPEM); block != nil {
+			if cert, err := x509.ParseCertificate(block.Bytes); err == nil && cert.Subject.CommonName != "" {
+				hostID = cert.Subject.CommonName
+			}
+		}
+	}
+	if hostID == "" {
+		hostID, _ = os.Hostname()
+	}
+	c, err := agentclient.Dial(r.addr, hostID, certPEM, keyPEM, caPEM)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return c, hostID, key, nil
+}
+
+func cmdServer(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: sysos_backup server <run|add-host> ...")
+	}
+	switch args[0] {
+	case "run":
+		fs := flag.NewFlagSet("server run", flag.ExitOnError)
+		addr := fs.String("addr", ":8443", "监听地址")
+		allow := fs.String("allow", "", "允许接入的主机 ID（逗号分隔；缺省不限制）")
+		dir := fs.String("dir", "", "服务目录（缺省取位置参数）")
+		if err := parseCmdLine(fs, args[1:]); err != nil {
+			return err
+		}
+		target := fs.Arg(0)
+		if target == "" {
+			target = *dir
+		}
+		if target == "" {
+			return fmt.Errorf("用法: sysos_backup server run <服务目录> [--addr :8443]")
+		}
+		var hosts []string
+		for _, h := range strings.Split(*allow, ",") {
+			if strings.TrimSpace(h) != "" {
+				hosts = append(hosts, strings.TrimSpace(h))
+			}
+		}
+		srv, err := server.New(server.Config{Dir: target, AllowedHosts: hosts})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("备份服务端启动: %s（数据目录 %s）\n", *addr, target)
+		fmt.Println("提示：首次启动已自动生成 CA 与服务端证书；用 `sysos_backup server add-host` 为主机签发 agent 证书。")
+		return srv.ListenAndServe(*addr)
+
+	case "keygen":
+		fs := flag.NewFlagSet("server keygen", flag.ExitOnError)
+		out := fs.String("out", "", "输出文件（缺省打印到 stdout 并写入服务目录 team.key）")
+		if err := parseCmdLine(fs, args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return fmt.Errorf("用法: sysos_backup server keygen <服务目录> [--out 文件]")
+		}
+		key := make([]byte, storage.KeyLen)
+		if _, err := rand.Read(key); err != nil {
+			return err
+		}
+		hexKey := hex.EncodeToString(key)
+		target := *out
+		if target == "" {
+			target = filepath.Join(fs.Arg(0), "team.key")
+		}
+		if err := os.WriteFile(target, []byte(hexKey+"\n"), 0o600); err != nil {
+			return err
+		}
+		fmt.Printf("团队仓库密钥已写入 %s（权限 0600）\n", target)
+		fmt.Println("该密钥用于远程备份的端到端加密：分发到所有 agent（--repo-key），一旦丢失，全部远程备份不可恢复。")
+		fmt.Println("请离线保存至少一份；不要提交到代码仓库。")
+		return nil
+
+	case "add-host":
+		fs := flag.NewFlagSet("server add-host", flag.ExitOnError)
+		out := fs.String("out", ".", "输出目录（agent 证书存放处）")
+		if err := parseCmdLine(fs, args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return fmt.Errorf("用法: sysos_backup server add-host <服务目录> <主机ID> [--out 目录]")
+		}
+		srv, err := server.New(server.Config{Dir: fs.Arg(0)})
+		if err != nil {
+			return err
+		}
+		pair, err := srv.IssueHostKey(fs.Arg(1))
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(*out, 0o755); err != nil {
+			return err
+		}
+		caPEM, err := os.ReadFile(filepath.Join(fs.Arg(0), "ca.pem"))
+		if err != nil {
+			return err
+		}
+		files := map[string][]byte{
+			"agent-cert.pem": pair.CertPEM,
+			"agent-key.pem":  pair.KeyPEM,
+			"server-ca.pem":  caPEM,
+		}
+		for name, data := range files {
+			if err := os.WriteFile(filepath.Join(*out, name), data, 0o600); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("已为 %q 签发证书：%s/{agent-cert.pem, agent-key.pem, server-ca.pem}\n", fs.Arg(1), *out)
+		fmt.Println("提醒：agent 目录请妥善保管（含私钥）；仓库密钥另行用 key-export 导出并离线保存。")
+		return nil
+
+	default:
+		return fmt.Errorf("用法: sysos_backup server <run|add-host> ...")
+	}
+}
+
+func cmdRemoteBackup(args []string) error {
+	fs := flag.NewFlagSet("remote-backup", flag.ExitOnError)
+	tag := fs.String("tag", "", "备份标签（可选）")
+	r := &remoteFlags{}
+	addRemoteFlags(fs, r)
+	addr := fs.String("addr", "", "服务端地址 host:port（缺省取第一个位置参数）")
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	positional := fs.Args()
+	if *addr == "" && len(positional) >= 1 {
+		*addr = positional[0]
+		positional = positional[1:]
+	}
+	if *addr == "" || len(positional) < 1 {
+		return fmt.Errorf("用法: sysos_backup remote-backup <地址> <备份源目录> [--tag T] [--host-id H --ca F --cert F --agent-key F --repo-key F]")
+	}
+	r.addr = *addr
+	c, hostID, key, err := r.dialAgent()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	sourceAbs, err := filepath.Abs(positional[0])
+	if err != nil {
+		return err
+	}
+	repo, err := agentclient.NewRemoteRepository(c, key, hostID, sourceAbs)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("开始远程备份 %s -> %s（%s）\n", positional[0], r.addr, hostID)
+	start := time.Now()
+	snap, err := backup.BackupWith(repo, positional[0], *tag, backup.Options{Host: hostID})
+	if err != nil {
+		return err
+	}
+	printBackupSummary(snap, start)
+	return nil
+}
+
+func cmdRemoteRestore(args []string) error {
+	fs := flag.NewFlagSet("remote-restore", flag.ExitOnError)
+	r := &remoteFlags{}
+	addRemoteFlags(fs, r)
+	addr := fs.String("addr", "", "服务端地址 host:port（缺省取第一个位置参数）")
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	positional := fs.Args()
+	if *addr == "" && len(positional) >= 1 {
+		*addr = positional[0]
+		positional = positional[1:]
+	}
+	if *addr == "" || len(positional) < 2 {
+		return fmt.Errorf("用法: sysos_backup remote-restore <地址> <快照ID> <目标目录> [--host-id H --ca F --cert F --agent-key F --repo-key F]")
+	}
+	r.addr = *addr
+	c, hostID, key, err := r.dialAgent()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	repo, err := agentclient.NewRemoteRepository(c, key, hostID, "")
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	files, bytes, err := backup.Restore(repo, positional[0], positional[1])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("远程恢复完成 %d 个文件（%s）到 %s，耗时 %s\n", files, human(bytes), positional[1], time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func cmdRemoteImages(args []string) error {
+	fs := flag.NewFlagSet("remote-images", flag.ExitOnError)
+	r := &remoteFlags{}
+	addRemoteFlags(fs, r)
+	addr := fs.String("addr", "", "服务端地址 host:port（缺省取第一个位置参数）")
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	positional := fs.Args()
+	if *addr == "" && len(positional) >= 1 {
+		*addr = positional[0]
+		positional = positional[1:]
+	}
+	if *addr == "" {
+		return fmt.Errorf("用法: sysos_backup remote-images <地址> [主机] [备份源] [--host-id H --ca F --cert F --agent-key F --repo-key F]")
+	}
+	r.addr = *addr
+	hostID, source := "", ""
+	if len(positional) >= 1 {
+		hostID = positional[0]
+	}
+	if len(positional) >= 2 {
+		source = positional[1]
+	}
+	c, derivedHost, _, err := r.dialAgent()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if hostID == "" {
+		hostID = derivedHost // 缺省用证书 CN 派生的主机标识
+	}
+	entries, err := c.List(hostID, source)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		fmt.Println("（没有匹配的恢复点）")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "快照ID	时间	主机	标签	文件数	原始大小")
+	for _, e := range entries {
+		fmt.Fprintf(w, "%s	%s	%s	%s	%d	%s\n",
+			e.ID, time.Unix(0, e.Time).Format("2006-01-02 15:04:05"), e.Host, e.Tag, e.Files, human(e.RawSize))
+	}
+	w.Flush()
+	return nil
+}
+
+// printBackupSummary 打印备份汇总（本地与远程共用）。
+func printBackupSummary(snap *storage.Snapshot, start time.Time) {
+	s := snap.Stats
+	fmt.Printf("备份完成 快照ID=%s 耗时=%s\n", snap.ID, time.Since(start).Round(time.Millisecond))
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintf(w, "  文件总数\t%d（未变化 %d / 有变化 %d / 跳过 %d / 读取失败 %d）\n",
+		s.FilesScanned, s.FilesUnchanged, s.FilesChanged, s.FilesSkipped, s.FilesErrored)
+	fmt.Fprintf(w, "  数据块\t新增 %d / 复用 %d（零块 %s 未存储）\n", s.ChunksNew, s.ChunksReused, human(s.ZeroBytes))
+	fmt.Fprintf(w, "  写入量\t%s（去重节省 %s）\n", human(s.BytesUploaded), human(s.BytesDedupSaved))
+	fmt.Fprintf(w, "  实际落盘\t%s（压缩前 %s）\n", human(s.BytesStored), human(s.BytesUploaded))
+	w.Flush()
+	if len(snap.Errors) > 0 {
+		fmt.Fprintf(os.Stderr, "\n警告: 有 %d 个条目未能备份，它们不包含在本次恢复点中:\n", len(snap.Errors))
+		const maxShown = 20
+		for i, e := range snap.Errors {
+			if i == maxShown {
+				fmt.Fprintf(os.Stderr, "  …… 其余 %d 条略\n", len(snap.Errors)-maxShown)
+				break
+			}
+			fmt.Fprintf(os.Stderr, "  - %s: %s\n", e.Path, e.Err)
+		}
+	}
+}
+
+func cmdKeyExport(args []string) error {
+	fs := flag.NewFlagSet("key-export", flag.ExitOnError)
+	out := fs.String("out", "", "输出文件（缺省打印到 stdout）")
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup key-export <仓库目录> [-out 文件]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	credOut, err := cred.credential()
+	if err != nil {
+		return err
+	}
+	key, err := repo.ExportKey(credOut)
+	if err != nil {
+		return err
+	}
+	if *out == "" {
+		fmt.Println(key)
+		fmt.Fprintln(os.Stderr, "请把以上密钥按敏感介质离线保存（建议至少两份异地）：密钥或口令丢失，数据将无法恢复。")
+		return nil
+	}
+	if err := os.WriteFile(*out, []byte(key+"\n"), 0o600); err != nil {
+		return err
+	}
+	fmt.Printf("密钥已写入 %s（权限 0600）。请离线保存至少两份：密钥或口令丢失，数据将无法恢复。\n", *out)
+	return nil
+}
+
+func human(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
