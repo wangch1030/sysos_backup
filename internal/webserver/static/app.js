@@ -5,9 +5,15 @@ const $ = (sel) => document.querySelector(sel);
 const state = {
   token: localStorage.getItem("sb_token") || "",
   view: "overview",
-  overview: null,
-  tasks: [],
   poll: null,
+};
+
+const SUBS = {
+  overview: "仓库总览与最近活动",
+  snapshots: "文件备份的恢复点（快照）",
+  images: "整机块级镜像的恢复点",
+  tasks: "备份 / 恢复 / 校验任务的实时进度",
+  hosts: "参与备份的主机与备份源",
 };
 
 /* ---------- 基础工具 ---------- */
@@ -29,6 +35,8 @@ function fmtBytes(n) {
   return `${v.toFixed(i ? 1 : 0)} ${u[i]}`;
 }
 function fmtNum(n) { return (n ?? 0).toLocaleString("zh-CN"); }
+
+const ICON_EMPTY = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>`;
 
 async function api(path, opts = {}) {
   const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
@@ -62,6 +70,7 @@ $("#modal").onclick = (e) => { if (e.target.id === "modal") closeModal(); };
 function showLogin() {
   $("#login").classList.remove("hidden");
   $("#app").classList.add("hidden");
+  stopPoll();
 }
 function showApp() {
   $("#login").classList.add("hidden");
@@ -69,6 +78,7 @@ function showApp() {
 }
 async function doLogin() {
   const pass = $("#login-pass").value;
+  if (!pass) { toast("请输入口令", true); return; }
   try {
     const r = await api("/api/login", { method: "POST", body: JSON.stringify({ password: pass }) });
     state.token = r.token;
@@ -85,7 +95,6 @@ async function doLogin() {
 function logout() {
   state.token = "";
   localStorage.removeItem("sb_token");
-  stopPoll();
   showLogin();
 }
 $("#login-btn").onclick = doLogin;
@@ -94,19 +103,17 @@ $("#logout").onclick = logout;
 
 /* ---------- 视图 ---------- */
 
-const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", hosts: "主机" };
-
 function setView(v) {
   state.view = v;
   document.querySelectorAll(".sidebar nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === v));
-  $("#page-title").textContent = TITLES[v];
+  $("#page-title").textContent = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", hosts: "主机" }[v];
+  $("#page-sub").textContent = SUBS[v];
   render();
 }
 document.querySelectorAll(".sidebar nav a").forEach((a) => { a.onclick = () => setView(a.dataset.view); });
 
 async function render() {
   const el = $("#content");
-  el.innerHTML = `<p class="muted">加载中…</p>`;
   try {
     if (state.view === "overview") await renderOverview(el);
     else if (state.view === "snapshots") await renderSnapshots(el);
@@ -114,39 +121,38 @@ async function render() {
     else if (state.view === "tasks") await renderTasks(el);
     else if (state.view === "hosts") await renderHosts(el);
   } catch (e) {
-    el.innerHTML = `<p class="error">加载失败：${esc(e.message)}</p>`;
+    el.innerHTML = `<div class="panel"><div class="empty">${ICON_EMPTY}<p class="error">加载失败：${esc(e.message)}</p></div></div>`;
   }
 }
 
-function statCard(k, v, sub) {
-  return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}${sub ? ` <small>${esc(sub)}</small>` : ""}</div></div>`;
+function statCard(k, v, sub, color) {
+  return `<div class="card ${color || ""}"><div class="k">${esc(k)}</div><div class="v">${v}${sub ? ` <small>${esc(sub)}</small>` : ""}</div></div>`;
 }
 
 async function renderOverview(el) {
   const o = await api("/api/overview");
-  state.overview = o;
   $("#foot-version").textContent = "v" + (o.version || "?");
   const running = o.tasks?.running ?? 0;
   el.innerHTML = `
     <div class="cards">
       ${statCard("仓库占用", fmtBytes(o.repo.disk_bytes), `${fmtNum(o.repo.chunks)} 块`)}
-      ${statCard("文件快照", fmtNum(o.snapshots.count), o.snapshots.latest ? "最近 " + fmtTime(o.snapshots.latest) : "")}
-      ${statCard("镜像", fmtNum(o.images.count), o.images.latest ? "最近 " + fmtTime(o.images.latest) : "")}
-      ${statCard("运行中任务", fmtNum(running))}
-      ${statCard("主机", fmtNum((o.hosts || []).length))}
-      ${statCard("加密仓库", o.repo.encrypted ? "是" : "否")}
+      ${statCard("文件快照", fmtNum(o.snapshots.count), o.snapshots.latest ? "最近 " + fmtTime(o.snapshots.latest) : "暂无")}
+      ${statCard("镜像", fmtNum(o.images.count), o.images.latest ? "最近 " + fmtTime(o.images.latest) : "暂无")}
+      ${statCard("运行中任务", fmtNum(running), running ? "前往任务页查看" : "", running ? "amber" : "green")}
+      ${statCard("参与主机", fmtNum((o.hosts || []).length))}
+      ${statCard("静态加密", o.repo.encrypted ? "已启用" : "未启用", o.repo.encrypted ? "服务端/磁盘只见密文" : "", o.repo.encrypted ? "green" : "")}
     </div>
-    <div class="panel"><h3>最近任务</h3>${taskTable(o.tasks_recent || [], true)}</div>
-    <div class="panel"><h3>最近快照</h3>${snapshotTable((o.snapshots_recent || []).slice(0, 8), true)}</div>`;
+    <div class="panel"><h3>最近任务 <span class="muted">点击行查看详情与日志</span></h3>${taskTable(o.tasks_recent || [])}</div>
+    <div class="panel"><h3>最近快照 <span class="muted">点击行查看文件清单</span></h3>${snapshotTable((o.snapshots_recent || []).slice(0, 8))}</div>`;
   bindTaskRows();
   bindSnapshotRows();
 }
 
-function taskTable(tasks, compact) {
-  if (!tasks.length) return `<p class="muted" style="padding:12px 16px">暂无任务</p>`;
+function taskTable(tasks) {
+  if (!tasks.length) return `<div class="empty">${ICON_EMPTY}<p>暂无任务。点击右上角"新建备份"开始。</p></div>`;
   const rows = tasks.map((t) => `
     <tr data-task="${esc(t.id)}">
-      <td>${esc(t.id)}</td>
+      <td class="mono">${esc(t.id)}</td>
       <td>${esc(kindName(t.kind))}</td>
       <td>${esc(t.target)}${t.tag ? ` <span class="badge plain">${esc(t.tag)}</span>` : ""}</td>
       <td><span class="badge ${t.status}">${statusName(t.status)}</span></td>
@@ -161,17 +167,15 @@ function kindName(k) {
 function statusName(s) { return { running: "运行中", done: "完成", error: "失败" }[s] || s; }
 function progressCell(t) {
   if (t.status === "done") return `<span class="muted">完成</span>`;
-  if (t.status === "error") return `<span class="error">${esc(t.error || "失败")}</span>`;
+  if (t.status === "error") return `<span class="error" title="${esc(t.error)}">${esc(t.error || "失败")}</span>`;
   const frac = t.frac >= 0 ? Math.round(t.frac * 100) : -1;
   const bar = frac >= 0
     ? `<div class="bar"><i style="width:${frac}%"></i></div>`
-    : `<div class="bar"><i style="width:35%"></i></div>`;
-  return `${bar}<div class="muted" style="font-size:12px">${frac >= 0 ? frac + "% " : ""}${esc(t.detail || "")}</div>`;
+    : `<div class="bar indet"><i></i></div>`;
+  return `${bar}<div class="muted" style="font-size:12px;margin-top:3px">${frac >= 0 ? frac + "% · " : ""}${esc(t.detail || "")}</div>`;
 }
 function bindTaskRows() {
-  document.querySelectorAll("tr[data-task]").forEach((tr) => {
-    tr.onclick = () => showTask(tr.dataset.task);
-  });
+  document.querySelectorAll("tr[data-task]").forEach((tr) => { tr.onclick = () => showTask(tr.dataset.task); });
 }
 
 async function showTask(id) {
@@ -184,7 +188,7 @@ async function showTask(id) {
         <b>类型</b><span>${esc(kindName(task.kind))}</span>
         <b>目标</b><span>${esc(task.target)}</span>
         <b>状态</b><span><span class="badge ${task.status}">${statusName(task.status)}</span></span>
-        <b>详情</b><span>${esc(task.detail || "")}</span>
+        <b>进度</b><span>${esc(task.detail || "")}</span>
         <b>错误</b><span class="error">${esc(task.error || "")}</span>
       </div>
       ${res ? "<h4>结果</h4>" + res : ""}
@@ -192,29 +196,27 @@ async function showTask(id) {
   } catch (e) { toast(e.message, true); }
 }
 
-function snapshotTable(list, compact) {
-  if (!list.length) return `<p class="muted" style="padding:12px 16px">暂无快照</p>`;
+function snapshotTable(list) {
+  if (!list.length) return `<div class="empty">${ICON_EMPTY}<p>暂无快照。点击右上角"新建备份"开始。</p></div>`;
   const rows = list.map((s) => `
     <tr data-snap="${esc(s.id)}">
-      <td>${esc(s.id)}</td>
+      <td class="mono">${esc(s.id)}</td>
       <td>${fmtTime(s.time)}</td>
       <td>${esc(s.host)}</td>
       <td>${esc(s.tag || "")}</td>
       <td class="num">${fmtNum(s.files)}</td>
       <td class="num">${fmtBytes(s.raw_size)}</td>
-      <td>${s.file_errors ? `<span class="badge error">${s.file_errors}</span>` : `<span class="muted">0</span>`}</td>
+      <td>${s.file_errors ? `<span class="badge error">${s.file_errors} 个失败</span>` : `<span class="muted">0</span>`}</td>
     </tr>`).join("");
   return `<table><thead><tr><th>快照ID</th><th>时间</th><th>主机</th><th>标签</th><th class="num">文件数</th><th class="num">原始大小</th><th>读取失败</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 function bindSnapshotRows() {
-  document.querySelectorAll("tr[data-snap]").forEach((tr) => {
-    tr.onclick = () => showSnapshot(tr.dataset.snap);
-  });
+  document.querySelectorAll("tr[data-snap]").forEach((tr) => { tr.onclick = () => showSnapshot(tr.dataset.snap); });
 }
 
 async function renderSnapshots(el) {
   const { snapshots } = await api("/api/snapshots");
-  el.innerHTML = `<div class="panel"><h3>文件快照（${snapshots.length}）</h3>${snapshotTable(snapshots)}</div>`;
+  el.innerHTML = `<div class="panel"><h3>文件快照 <span class="muted">${snapshots.length} 个</span></h3>${snapshotTable(snapshots)}</div>`;
   bindSnapshotRows();
 }
 
@@ -223,7 +225,7 @@ async function showSnapshot(id) {
     const d = await api("/api/snapshots/" + encodeURIComponent(id));
     const s = d.snapshot;
     const files = (d.files || []).map((f) =>
-      `<tr><td>${esc(f.path)}</td><td class="num">${fmtNum(f.size)}</td><td>${fmtTime(f.mtime)}</td><td class="num">${(f.chunks || []).length}</td></tr>`).join("");
+      `<tr><td class="mono">${esc(f.path)}</td><td class="num">${fmtNum(f.size)}</td><td>${fmtTime(f.mtime)}</td><td class="num">${(f.chunks || []).length}</td></tr>`).join("");
     const errs = (s.errors || []).map((e) => `<li>${esc(e.path)}：${esc(e.err)}</li>`).join("");
     openModal("快照 " + s.id, `
       <div class="kv">
@@ -251,7 +253,7 @@ function restoreDialog(snapID) {
     if (!dest) { toast("请填写目标目录", true); return; }
     try {
       await api("/api/restores", { method: "POST", body: JSON.stringify({ snapshot_id: snapID, dest }) });
-      closeModal(); toast("恢复任务已创建，可在"任务"页查看进度");
+      closeModal(); toast("恢复任务已创建，可在任务页查看进度");
       setView("tasks");
     } catch (e) { toast(e.message, true); }
   };
@@ -261,13 +263,13 @@ async function renderImages(el) {
   const { images } = await api("/api/images");
   const rows = images.map((m) => `
     <tr data-img="${esc(m.id)}">
-      <td>${esc(m.id)}</td><td>${fmtTime(m.time)}</td><td>${esc(m.host)}</td><td>${esc(m.tag || "")}</td>
+      <td class="mono">${esc(m.id)}</td><td>${fmtTime(m.time)}</td><td>${esc(m.host)}</td><td>${esc(m.tag || "")}</td>
       <td class="num">${fmtBytes(m.disk_size)}</td><td>${esc(m.layout.style)}${m.layout.full_disk_scan ? "（全盘扫描）" : ""}</td>
       <td class="num">${fmtBytes(imageStoredBytes(m))}</td>
     </tr>`).join("");
-  el.innerHTML = `<div class="panel"><h3>镜像（${images.length}）</h3>
-    <table><thead><tr><th>镜像ID</th><th>时间</th><th>主机</th><th>标签</th><th class="num">磁盘</th><th>布局</th><th class="num">有效数据</th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="7" class="muted">暂无镜像</td></tr>`}</tbody></table></div>`;
+  el.innerHTML = `<div class="panel"><h3>镜像 <span class="muted">${images.length} 个</span></h3>
+    ${images.length ? `<table><thead><tr><th>镜像ID</th><th>时间</th><th>主机</th><th>标签</th><th class="num">磁盘</th><th>布局</th><th class="num">有效数据</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="empty">${ICON_EMPTY}<p>暂无镜像。点击右上角"镜像备份"，选择磁盘或镜像文件开始。</p></div>`}</div>`;
   document.querySelectorAll("tr[data-img]").forEach((tr) => { tr.onclick = () => showImage(tr.dataset.img); });
 }
 function imageStoredBytes(m) {
@@ -280,7 +282,7 @@ async function showImage(id) {
   try {
     const { image: m } = await api("/api/images/" + encodeURIComponent(id));
     const parts = (m.layout.partitions || []).map((p) =>
-      `<tr><td>${p.index}</td><td>${fmtBytes(p.start_byte)} – ${fmtBytes(p.end_byte)}</td><td>${esc(p.type)}</td><td>${esc(p.name || "")}</td><td>${esc(p.collector || "整区采集")}</td></tr>`).join("");
+      `<tr><td>${p.index}</td><td class="num">${fmtBytes(p.start_byte)} – ${fmtBytes(p.end_byte)}</td><td>${esc(p.type)}</td><td>${esc(p.name || "")}</td><td>${esc(p.collector || "整区采集")}</td></tr>`).join("");
     const notes = (m.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
     const st = m.stats;
     openModal("镜像 " + m.id, `
@@ -302,7 +304,7 @@ function imageRestoreDialog(id) {
   openModal("恢复镜像", `
     <label class="field"><span>镜像</span><input value="${esc(id)}" disabled></label>
     <label class="field"><span>目标磁盘 / 文件</span><input id="m-dev" placeholder="例如 /dev/sda 或 \\\\.\\PhysicalDrive1"></label>
-    <label class="field"><span><input type="checkbox" id="m-zf"> 显式清零分区内未存储区域（默认 thin 写入）</span></label>
+    <label class="check"><input type="checkbox" id="m-zf"> 显式清零分区内未存储区域（默认 thin 写入）</label>
     <p class="error">警告：目标磁盘原有数据将被覆盖，操作不可逆。</p>`,
     `<button id="m-go" class="primary">开始恢复</button>`);
   $("#m-go").onclick = async () => {
@@ -319,8 +321,7 @@ function imageRestoreDialog(id) {
 
 async function renderTasks(el) {
   const { tasks } = await api("/api/tasks");
-  state.tasks = tasks;
-  el.innerHTML = `<div class="panel"><h3>任务（最近 ${tasks.length}）</h3>${taskTable(tasks)}</div>`;
+  el.innerHTML = `<div class="panel"><h3>任务 <span class="muted">最近 ${tasks.length} 个，2 秒自动刷新</span></h3>${taskTable(tasks)}</div>`;
   bindTaskRows();
 }
 
@@ -329,9 +330,9 @@ async function renderHosts(el) {
   const rows = hosts.map((h) => `
     <tr><td>${esc(h.host)}</td><td class="num">${fmtNum(h.snapshots)}</td><td class="num">${fmtNum(h.images)}</td>
     <td>${fmtTime(h.last_backup)}</td><td>${(h.sources || []).map(esc).join("<br>")}</td></tr>`).join("");
-  el.innerHTML = `<div class="panel"><h3>主机（${hosts.length}）</h3>
-    <table><thead><tr><th>主机</th><th class="num">快照</th><th class="num">镜像</th><th>最近备份</th><th>备份源</th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="5" class="muted">暂无数据</td></tr>`}</tbody></table></div>`;
+  el.innerHTML = `<div class="panel"><h3>主机 <span class="muted">${hosts.length} 台</span></h3>
+    ${hosts.length ? `<table><thead><tr><th>主机</th><th class="num">快照</th><th class="num">镜像</th><th>最近备份</th><th>备份源</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="empty">${ICON_EMPTY}<p>暂无主机数据。完成一次备份后这里会出现记录。</p></div>`}</div>`;
 }
 
 /* ---------- 新建动作 ---------- */
@@ -387,13 +388,7 @@ function startPoll() {
   stopPoll();
   state.poll = setInterval(async () => {
     try {
-      if (state.view === "tasks") {
-        const { tasks } = await api("/api/tasks");
-        state.tasks = tasks;
-        render();
-      } else if (state.view === "overview") {
-        render();
-      }
+      if (state.view === "tasks" || state.view === "overview") render();
     } catch (e) { /* 轮询失败静默，下次重试 */ }
   }, 2000);
 }
