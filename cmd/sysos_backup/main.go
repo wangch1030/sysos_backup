@@ -14,16 +14,20 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -908,7 +912,23 @@ func cmdWeb(args []string) error {
 	}
 	fmt.Printf("Web 控制台启动: http://%s（仓库 %s）\n", *addr, dir)
 	fmt.Println("浏览器打开上述地址即可登录；口令见仓库目录下的 web-password（权限 0600）。")
-	return http.ListenAndServe(*addr, srv.Handler())
+
+	// 优雅退出：收到 SIGINT/SIGTERM 后停止调度并排空在途请求（systemd 停服友好）。
+	srv.Start()
+	defer srv.Stop()
+	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 func cmdKeyExport(args []string) error {

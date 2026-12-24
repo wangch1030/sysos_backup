@@ -1,0 +1,31 @@
+# sysos_backup 备份一体机服务端（仓库 + Web 控制台 + 调度循环）
+# 安装：deploy/install.sh 或手动拷贝到 /etc/systemd/system/ 后
+#   systemctl daemon-reload && systemctl enable --now sysos-backup-server
+[Unit]
+Description=sysos_backup backup appliance server (repository + web console)
+Documentation=file:/usr/share/doc/sysos-backup/deploy-linux.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sysos-backup
+Group=sysos-backup
+ExecStart=/usr/local/bin/sysos_backup web serve /var/lib/sysos-backup --addr 127.0.0.1:8080
+Restart=on-failure
+RestartSec=3
+
+# 最小权限：只允许写仓库目录；/dev、/home 等隔离。
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/sysos-backup
+
+# 整机镜像备份需要读裸设备（/dev/sd*、/dev/nvme*）。默认不开（文件备份不需要）；
+# 确需镜像备份时取消注释（或以 root 运行服务并自行评估权限）。
+#DeviceAllow=/dev/sd[a-z] r
+#DeviceAllow=/dev/nvme[0-9]n[0-9] r
+
+[Install]
+WantedBy=multi-user.target

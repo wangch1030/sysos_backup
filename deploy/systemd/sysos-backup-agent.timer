@@ -1,0 +1,11 @@
+# 每天 02:30（本地时区）触发一次客户端备份；错过则补跑。
+[Unit]
+Description=Run sysos_backup client backup daily at 02:30
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

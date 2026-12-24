@@ -37,7 +37,7 @@ func Init(root string) (*Store, error) {
 		return nil, err
 	}
 	if _, err := os.Stat(root); err != nil {
-		if err := os.MkdirAll(filepath.Join(root, "data"), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(root, "data"), 0o700); err != nil {
 			return nil, err
 		}
 	}
@@ -86,7 +86,7 @@ func (s *Store) Put(blob []byte) (string, int64, bool, error) {
 	}
 	path := s.blobPath(id)
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", 0, false, err
 	}
 

@@ -85,6 +85,23 @@ go test ./...
 
 欢迎通过 issue 讨论与贡献，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
+## Linux 服务器部署
+
+最终受众是 Linux 服务器：一台做备份服务端（一体机角色），若干台做被备份客户端。
+
+```bash
+# 服务端（systemd 一键安装）
+GOOS=linux GOARCH=amd64 go build -o sysos_backup ./cmd/sysos_backup
+sudo ./deploy/install.sh --binary ./sysos_backup
+
+# 客户端定时备份（systemd timer）
+sudo cp deploy/systemd/sysos-backup-agent.{service,timer} /etc/systemd/system/
+sudo systemctl enable --now sysos-backup-agent.timer
+```
+
+完整步骤（证书签发、防火墙、镜像备份权限、升级回滚、故障排查）见
+[docs/deploy-linux.md](docs/deploy-linux.md)。
+
 ## License
 
 本项目以 [Apache License 2.0](LICENSE) 发布。第三方组件的许可信息见

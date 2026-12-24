@@ -1,0 +1,136 @@
+# Linux 服务器部署指南
+
+本文面向**把 sysos_backup 部署到 Linux 服务器**的运维者：一台服务器做备份服务端
+（一体机角色），若干台 Linux 服务器作为被备份的客户端。原理见
+[principles.md](principles.md)，格式与接口见 [design.md](design.md)。
+
+## 1. 架构与角色
+
+```
+┌────────────────────────── 备份服务端（一体机） ──────────────────────────┐
+│  sysos_backup web serve <仓库目录>                                      │
+│    · 内容寻址仓库（/var/lib/sysos-backup）                              │
+│    · Web 控制台（默认 127.0.0.1:8080）                                  │
+│    · 调度循环（控制台配置的定时策略）                                    │
+│    · 接收客户端 agent 的备份/恢复请求（mTLS）                            │
+└────────────────────────────────────────────────────────────────────────┘
+        ▲ mTLS（客户端证书，CN=主机标识）
+        │ remote-backup / remote-restore / remote-images
+┌───────┴────────┐ ┌──────────────┐ ┌──────────────┐
+│ 客户端 Linux A │ │ 客户端 Linux B │ │ 客户端 Linux C │   ← systemd timer 定时跑
+└────────────────┘ └──────────────┘ └──────────────┘
+```
+
+- **服务端**：存放仓库与控制台；可以就在你要部署的这台 Linux 服务器上。
+- **客户端**：被备份的机器；装同一个二进制，用 systemd timer 定时执行
+  `remote-backup`。块级幂等使失败重传安全。
+
+## 2. 系统要求
+
+| 项 | 要求 |
+|---|---|
+| 架构 | linux/amd64 或 linux/arm64（CI 产出交叉编译二进制） |
+| 初始化 | systemd（用 timer 做定时；cron 亦可） |
+| 文件备份 | 对备份源目录的读权限 |
+| 整机镜像备份 | 读裸设备（`/dev/sd*`、`/dev/nvme*`）：root 或设备授权 |
+| 端口 | 服务端默认 `127.0.0.1:8080`（仅本机）；对外需反代+TLS |
+
+## 3. 安装服务端
+
+```bash
+# 构建（或从发布包取二进制）
+GOOS=linux GOARCH=amd64 go build -o sysos_backup ./cmd/sysos_backup
+
+# 一键安装（创建用户/目录/systemd 服务并启动）
+sudo ./deploy/install.sh --binary ./sysos_backup --repo /var/lib/sysos-backup --addr 127.0.0.1:8080
+```
+
+手动安装等价步骤：创建系统用户 `sysos-backup`、目录 `/var/lib/sysos-backup`（0700）、
+拷贝二进制到 `/usr/local/bin`、安装
+[deploy/systemd/sysos-backup-server.service](../deploy/systemd/sysos-backup-server.service)
+并 `systemctl enable --now sysos-backup-server`。
+
+服务管理：
+
+```bash
+systemctl status sysos-backup-server
+journalctl -u sysos-backup-server -f          # 日志（含首启生成的口令位置）
+```
+
+**控制台口令**：首启生成于 `<仓库目录>/web-password`（0600）。登录后请把它和
+`key-export` 导出的仓库密钥一起离线保存——**口令或密钥丢失，备份数据不可恢复**。
+
+## 4. 对外提供控制台（可选）
+
+默认只监听 `127.0.0.1:8080`。需要远程访问时，**不要**直接裸暴露 HTTP：
+用 Nginx/Caddy 反向代理并终止 TLS，或限制源 IP：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name backup.example.com;
+    # ssl_certificate ...; ssl_certificate_key ...;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+    }
+}
+```
+
+## 5. 客户端 Linux 服务器接入
+
+1. 服务端签发客户端证书（在服务端机器上）：
+   ```bash
+   sysos_backup server add-host /var/lib/sysos-backup web-node-01 --out /etc/sysos-backup-node01
+   sysos_backup server keygen /var/lib/sysos-backup        # 团队仓库密钥（一次性，离线保管）
+   ```
+2. 把 `agent-cert.pem / agent-key.pem / server-ca.pem / team.key` 分发到客户端
+   `/etc/sysos-backup/`（0600，仅 root 可读）。
+3. 客户端安装二进制 + [sysos-backup-agent.service](../deploy/systemd/sysos-backup-agent.service)
+   与 [sysos-backup-agent.timer](../deploy/systemd/sysos-backup-agent.timer)：
+   ```bash
+   sudo systemctl enable --now sysos-backup-agent.timer
+   systemctl list-timers sysos-backup-agent.timer
+   ```
+   单元里的主机名（`%h`）须与证书 CN 一致；备份源与频率按需修改。
+4. 验证：客户端手动跑一次 `sysos_backup remote-backup ...`，服务端控制台
+   "任务/快照/主机" 页应出现记录。
+
+## 6. 整机镜像备份注意事项
+
+- 需要读裸设备权限；`systemd` 单元默认不开设备访问（见单元内注释），
+  确需时在服务端以 root 运行或授予 `DeviceAllow`。
+- 运行中的系统做镜像属于**崩溃一致性**：建议配合 LVM 快照或停机窗口；
+  恢复演练是硬门槛（见 principles.md §8）。
+- 恢复是 thin 写入：只回写存储过的块；`--zero-fill` 可选清零未存储区域。
+
+## 7. 升级与回滚
+
+```bash
+sudo systemctl stop sysos-backup-server
+sudo install -m 0755 <新二进制> /usr/local/bin/sysos_backup
+sudo systemctl start sysos-backup-server
+```
+仓库格式向后兼容声明见 design.md §4；升级前对仓库做一次 `verify` 与备份自身。
+
+## 8. 备份这个服务自身
+
+一体机自身的仓库与控制台配置也要备份（3-2-1）：
+
+```bash
+# 在服务端机器上，用本工具备份自身仓库与配置（排除运行中的锁文件影响较小）
+sysos_backup backup /var/backups/sysos-backup-self /var/lib/sysos-backup --tag self
+sysos_backup backup /var/backups/sysos-backup-self /etc/sysos-backup --tag self-conf
+```
+注意：备份运行中的仓库得到的是**崩溃一致性**快照；更稳妥的做法是停机窗口备份，
+或依赖仓库自身的原子落盘与 `verify`。
+
+## 9. 故障排查
+
+| 现象 | 排查 |
+|---|---|
+| 服务起不来 | `journalctl -u sysos-backup-server`；端口占用 `ss -ltnp` |
+| 控制台打不开 | 确认监听地址与防火墙/反代；`curl http://127.0.0.1:8080/api/health` |
+| 客户端连不上 | 证书 CN 与 `--host-id` 是否一致；CA 是否分发正确；时间偏差 |
+| 镜像备份失败 | 裸设备读权限；分区表是否可解析（控制台镜像详情看注记） |
+| 口令/密钥丢失 | **不可恢复**——这就是为什么要离线保存两份 |

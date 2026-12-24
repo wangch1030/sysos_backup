@@ -1,0 +1,19 @@
+# sysos_backup 客户端（被备份的 Linux 服务器）定时备份单元。
+# 配合 sysos-backup-agent.timer 使用；凭据放在 /etc/sysos-backup/（0600）。
+# %h 会被 systemd 展开为主机名，作为 agent 主机标识（须与证书 CN 一致）。
+[Unit]
+Description=sysos_backup client scheduled backup (remote-backup)
+Documentation=file:/usr/share/doc/sysos-backup/deploy-linux.md
+
+[Service]
+Type=oneshot
+# 备份源需要读权限；按需改为专用用户并授予源目录读权限。
+User=root
+ExecStart=/usr/local/bin/sysos_backup remote-backup \
+    https://backup.example.com:8443 /home \
+    --tag cron --host-id %h \
+    --ca /etc/sysos-backup/server-ca.pem \
+    --cert /etc/sysos-backup/agent-cert.pem \
+    --agent-key /etc/sysos-backup/agent-key.pem \
+    --repo-key /etc/sysos-backup/team.key
+# 失败时交由 timer 的下次触发重试；块级幂等使重传安全。

@@ -182,6 +182,7 @@ func newToken() string {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
+	mux.HandleFunc("GET /api/health", s.handleHealth) // 探活端点：不鉴权、只报存活
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("GET /api/overview", s.authed(s.handleOverview))
 	mux.HandleFunc("GET /api/snapshots", s.authed(s.handleSnapshots))
@@ -412,6 +413,11 @@ func (hi *hostInfo) sourcesAdd(src string) {
 		}
 	}
 	hi.Sources = append(hi.Sources, src)
+}
+
+// handleHealth 探活端点：不鉴权、不泄露仓库信息，仅报存活与版本。
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version})
 }
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {

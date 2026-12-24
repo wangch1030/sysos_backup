@@ -102,8 +102,9 @@ func initRepo(root string, cfgCrypto *CryptoConfig, key []byte) (*Repo, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+	// 仓库目录含备份数据与口令文件：0700，仅属主可访问。
 	for _, d := range []string{filepath.Join(root, "snapshots"), filepath.Join(root, "data")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
@@ -286,7 +287,7 @@ func (r *Repo) PutChunk(raw []byte) (string, int64, bool, error) {
 	}
 	path := r.chunkPath(id)
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", 0, false, err
 	}
 
