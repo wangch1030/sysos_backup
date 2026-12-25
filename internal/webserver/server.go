@@ -113,6 +113,8 @@ type Server struct {
 	alerts  []*Alert
 	stop    chan struct{}
 	tick    time.Duration // 调度循环间隔（测试可调小）
+
+	capAlerted bool // 容量告警迟滞状态（仅调度循环 goroutine 访问）
 }
 
 // Schedule 是一条定时备份策略。
@@ -134,6 +136,12 @@ type Schedule struct {
 	// 最近 N 个恢复点，更旧的快照文档自动删除；0 = 不限制。
 	// 删除的块在保留回收或下次 GC 时物理释放。
 	RetainKeep int `json:"retain_keep,omitempty"`
+	// GFS 分级保留（仅本机文件备份生效）：每个时间桶只保留最新一份，
+	// 各保留最近 K 个桶；与 RetainKeep 组合，被任一规则选中即存活。
+	KeepDaily   int `json:"keep_daily,omitempty"`
+	KeepWeekly  int `json:"keep_weekly,omitempty"`
+	KeepMonthly int `json:"keep_monthly,omitempty"`
+	KeepYearly  int `json:"keep_yearly,omitempty"`
 	// 二选一：IntervalSec（周期）或 DailyAt（每日 HH:MM，本地时区）
 	IntervalSec int    `json:"interval_sec,omitempty"`
 	DailyAt     string `json:"daily_at,omitempty"`
@@ -246,6 +254,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/schedules", s.authed(s.handleCreateSchedule))
 	mux.HandleFunc("DELETE /api/schedules/{id}", s.authed(s.handleDeleteSchedule))
 	mux.HandleFunc("POST /api/schedules/{id}/toggle", s.authed(s.handleToggleSchedule))
+	mux.HandleFunc("POST /api/schedules/{id}/preview", s.authed(s.handleSchedulePreview))
 	mux.HandleFunc("GET /api/alerts", s.authed(s.handleAlerts))
 	mux.HandleFunc("GET /api/notify", s.authed(s.handleGetNotify))
 	mux.HandleFunc("POST /api/notify", s.authed(s.handleSetNotify))
@@ -330,9 +339,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if len(imgs) > 0 {
 		latestImage = imgs[0].Time
 	}
+	// 仓库所在文件系统的容量水位（阈值告警见通知设置）。
+	disk := map[string]any{}
+	if total, free, derr := fsUsage(s.repo.Root()); derr == nil && total > 0 {
+		disk["total"] = total
+		disk["free"] = free
+		disk["used_percent"] = (total - free) * 100 / total
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":          s.version,
 		"repo":             map[string]any{"root": s.repo.Root(), "encrypted": s.repo.Encrypted(), "chunks": st.Chunks, "disk_bytes": st.DiskBytes, "temp_files": st.TempFiles, "temp_bytes": st.TempBytes},
+		"disk":             disk,
 		"snapshots":        map[string]any{"count": len(snaps), "latest": latestSnap},
 		"images":           map[string]any{"count": len(imgs), "latest": latestImage},
 		"tasks":            map[string]any{"running": running},
@@ -917,7 +934,37 @@ func (s *Server) schedLoop(stop chan struct{}) {
 			return
 		case <-tick.C:
 			s.runDueSchedules(time.Now())
+			s.checkCapacity()
 		}
+	}
+}
+
+// checkCapacity 检查仓库磁盘水位：越过通知页配置的阈值时告警（外发通知）。
+// 仅调度循环单 goroutine 调用，无需加锁。
+func (s *Server) checkCapacity() {
+	pct := s.notifier.Config().DiskAlertPercent
+	if pct <= 0 {
+		s.capAlerted = false
+		return
+	}
+	total, free, err := fsUsage(s.cfg.RepoDir)
+	if err != nil || total == 0 {
+		return
+	}
+	s.capacityStep((total-free)*100/total, uint64(pct), human(int64(free)))
+}
+
+// capacityStep 是水位判定的可测核心：越过阈值告警一次；
+// 回落到阈值下方 2 个百分点才复位（迟滞防抖，避免临界抖动刷屏）。
+func (s *Server) capacityStep(usedPct, threshold uint64, freeStr string) {
+	if !s.capAlerted && usedPct >= threshold {
+		s.capAlerted = true
+		s.addAlert("capacity", s.cfg.RepoDir, fmt.Errorf(
+			"磁盘水位 %d%% 已达阈值 %d%%（剩余 %s）", usedPct, threshold, freeStr))
+		return
+	}
+	if s.capAlerted && usedPct+2 < threshold {
+		s.capAlerted = false
 	}
 }
 
@@ -949,17 +996,21 @@ func (s *Server) runDueSchedules(now time.Time) {
 		sc.LastRun = now.UnixNano()
 		kind, source, tag := "backup", sc.Source, sc.Tag
 		device, mode, host := sc.Device, sc.Mode, sc.Host
-		retain := sc.RetainKeep
+		policy := retentionPolicy{
+			KeepLast: sc.RetainKeep, KeepDaily: sc.KeepDaily,
+			KeepWeekly: sc.KeepWeekly, KeepMonthly: sc.KeepMonthly,
+			KeepYearly: sc.KeepYearly,
+		}
 		if sc.Type == "image" {
 			kind = "image-backup"
 		}
 		sc.mu.Unlock()
-		s.runSchedule(kind, source, device, tag, mode, host, retain)
+		s.runSchedule(kind, source, device, tag, mode, host, policy)
 	}
 }
 
 // runSchedule 执行一条到期策略：本机文件备份 / 本机镜像备份 / 派发到 agent。
-func (s *Server) runSchedule(kind, source, device, tag, mode, host string, retainKeep int) {
+func (s *Server) runSchedule(kind, source, device, tag, mode, host string, policy retentionPolicy) {
 	if host != "" {
 		params := wire.TaskMsg{Kind: kind, Source: source, Device: device, Tag: tag, Mode: mode}
 		target := host + ": " + source + device
@@ -993,9 +1044,10 @@ func (s *Server) runSchedule(kind, source, device, tag, mode, host string, retai
 			return
 		}
 		result := map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats}
-		// 保留策略：只留最近 N 份，多余的删除文档；空闲时顺带回收孤儿块。
-		if deleted := s.applyRetention(source, retainKeep); deleted > 0 {
+		// 保留策略（keep-last / GFS）：多余的恢复点删除文档；空闲时顺带回收孤儿块。
+		if deleted, delIDs := s.applyRetentionPolicy(source, policy); deleted > 0 {
 			result["retention_deleted"] = deleted
+			result["retention_deleted_ids"] = delIDs
 			if !s.gcBusyExcept(t.ID) {
 				if gcRes, err := s.repo.GC(storage.GCOptions{}); err == nil {
 					result["gc_freed_bytes"] = gcRes.FreedBytes
@@ -1004,36 +1056,6 @@ func (s *Server) runSchedule(kind, source, device, tag, mode, host string, retai
 		}
 		t.finish(result)
 	})
-}
-
-// applyRetention 对一个备份源强制执行保留份数：保留最近 keep 个恢复点，
-// 更旧的快照文档删除（块成为孤儿，由随后的 GC 物理回收）。返回删除数。
-// keep <= 0 表示不限制。源路径按绝对路径匹配（与备份引擎记录一致）。
-func (s *Server) applyRetention(source string, keep int) int {
-	if keep <= 0 || source == "" {
-		return 0
-	}
-	abs, err := filepath.Abs(source)
-	if err != nil {
-		abs = source
-	}
-	list, err := s.repo.ListSnapshots() // 已按时间新→旧
-	if err != nil {
-		return 0
-	}
-	var match []storage.SnapshotInfo
-	for _, si := range list {
-		if si.Source == source || si.Source == abs {
-			match = append(match, si)
-		}
-	}
-	deleted := 0
-	for _, si := range match[min(keep, len(match)):] {
-		if s.repo.DeleteSnapshot(si.ID) == nil {
-			deleted++
-		}
-	}
-	return deleted
 }
 
 // gcBusyExcept 报告除 excludeID 外是否有"会写新块"的任务在运行
@@ -1081,6 +1103,10 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		Mode        string `json:"mode"`        // 文件备份模式
 		Host        string `json:"host"`        // 执行主机（空=本机）
 		RetainKeep  int    `json:"retain_keep"` // 保留份数（仅本机文件备份）
+		KeepDaily   int    `json:"keep_daily"`
+		KeepWeekly  int    `json:"keep_weekly"`
+		KeepMonthly int    `json:"keep_monthly"`
+		KeepYearly  int    `json:"keep_yearly"`
 		IntervalSec int    `json:"interval_sec"`
 		DailyAt     string `json:"daily_at"`
 	}
@@ -1121,12 +1147,12 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "agent 编排未启用，不能派发到主机"})
 		return
 	}
-	if req.RetainKeep < 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "retain_keep 不能为负"})
+	if req.RetainKeep < 0 || req.KeepDaily < 0 || req.KeepWeekly < 0 || req.KeepMonthly < 0 || req.KeepYearly < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "保留规则不能为负"})
 		return
 	}
-	if req.Host != "" && req.RetainKeep > 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "保留份数仅对本机备份生效，派发策略请勿设置"})
+	if req.Host != "" && (req.RetainKeep > 0 || req.KeepDaily > 0 || req.KeepWeekly > 0 || req.KeepMonthly > 0 || req.KeepYearly > 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "保留策略仅对本机文件备份生效，派发策略请勿设置"})
 		return
 	}
 	if req.IntervalSec <= 0 && req.DailyAt == "" {
@@ -1142,7 +1168,9 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	s.schedMu.Lock()
 	sc := &Schedule{ID: fmt.Sprintf("sch-%d", len(s.scheds)+1), Name: req.Name, Source: req.Source,
 		Tag: req.Tag, Type: kind, Device: req.Device, Mode: req.Mode, Host: req.Host,
-		RetainKeep: req.RetainKeep, IntervalSec: req.IntervalSec, DailyAt: req.DailyAt, Enabled: true}
+		RetainKeep: req.RetainKeep, KeepDaily: req.KeepDaily, KeepWeekly: req.KeepWeekly,
+		KeepMonthly: req.KeepMonthly, KeepYearly: req.KeepYearly,
+		IntervalSec: req.IntervalSec, DailyAt: req.DailyAt, Enabled: true}
 	s.scheds = append(s.scheds, sc)
 	s.persistSchedulesLocked()
 	s.schedMu.Unlock()

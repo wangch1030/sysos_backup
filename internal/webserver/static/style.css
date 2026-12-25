@@ -96,6 +96,7 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
 label.field { display: block; margin: 12px 0; }
 label.field > span { display: block; margin-bottom: 4px; color: var(--muted); font-size: 12px; }
 label.field input, label.field select { width: 100%; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0 12px; }
 label.check { display: flex; align-items: center; gap: 8px; margin: 12px 0; font-size: 13px; cursor: pointer; }
 
 /* ---------- 卡片 ---------- */

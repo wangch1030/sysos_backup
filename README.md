@@ -24,7 +24,8 @@ sysos_backup 是一个用 Go 编写的内容寻址（content-addressed）备份�
 - **数据可靠**：写入全部原子落盘（临时文件 + fsync + rename），断电不会
   产生半截文件；`verify`/`image-verify` 可随时校验仓库或单个恢复点。
 - **空间治理**：恢复点删除（delete/image-delete）+ 孤儿块回收（gc，
-  mark-and-sweep）+ 调度保留策略（只留最近 N 份，自动清理）。
+  mark-and-sweep）+ 调度保留策略（keep-last 与 GFS 日/周/月/年分级保留，
+  支持"模拟"预览将删除哪些）+ 磁盘水位阈值告警。
 - **告警通知**：任务失败即时外发（webhook JSON 回调 / 邮件 SMTP，
   支持 STARTTLS 与隐式 TLS），可选任务成功通知；控制台「通知」页
   配置并可发送测试通知。
@@ -102,7 +103,7 @@ go test ./...
 - [ ] 恢复介质 ISO（定制 WinPE / Linux，内置工具一键还原）
 - [x] 恢复点删除 + 孤儿块回收（GC）+ 调度保留策略（retain N 份）
 - [x] 告警通知外发（webhook / 邮件 SMTP，控制台配置 + 测试发送）
-- [ ] 容量水位告警与 GFS 分级保留（keep-daily/weekly/monthly）
+- [x] 容量水位告警（阈值外发通知）+ GFS 分级保留（日/周/月/年 + 模拟预览）
 - [ ] pack 打包（小块合并为大文件，降低 inode/目录项开销）
 - [ ] 不可变存储 / 保留锁（防勒索）
 

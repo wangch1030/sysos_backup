@@ -146,6 +146,7 @@ async function renderOverview(el) {
   el.innerHTML = `
     <div class="cards">
       ${statCard("仓库占用", fmtBytes(o.repo.disk_bytes), `${fmtNum(o.repo.chunks)} 块`)}
+      ${o.disk && o.disk.total ? statCard("磁盘水位", (o.disk.used_percent ?? "?") + "%", `剩余 ${fmtBytes(o.disk.free)}`, o.disk.used_percent >= 85 ? "alert" : "") : ""}
       ${statCard("文件快照", fmtNum(o.snapshots.count), o.snapshots.latest ? "最近 " + fmtTime(o.snapshots.latest) : "暂无")}
       ${statCard("镜像", fmtNum(o.images.count), o.images.latest ? "最近 " + fmtTime(o.images.latest) : "暂无")}
       ${statCard("运行中任务", fmtNum(running), running ? "见任务页" : "", running ? "" : "")}
@@ -168,7 +169,18 @@ function alertTable(list) {
 
 /* ---------- 任务 ---------- */
 function kindName(k) {
-  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复", "image-verify": "镜像校验", gc: "孤儿块回收" }[k] || k;
+  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复", "image-verify": "镜像校验", gc: "孤儿块回收", capacity: "容量告警" }[k] || k;
+}
+
+// retainText 汇总一条策略的保留规则（表格展示）。
+function retainText(sc) {
+  const parts = [];
+  if (sc.retain_keep) parts.push(sc.retain_keep + " 份");
+  if (sc.keep_daily) parts.push("日 " + sc.keep_daily);
+  if (sc.keep_weekly) parts.push("周 " + sc.keep_weekly);
+  if (sc.keep_monthly) parts.push("月 " + sc.keep_monthly);
+  if (sc.keep_yearly) parts.push("年 " + sc.keep_yearly);
+  return parts.length ? parts.join(" + ") : "—";
 }
 function statusName(s) { return { running: "运行中", done: "完成", error: "失败" }[s] || s; }
 function progressCell(t) {
@@ -414,11 +426,12 @@ async function renderSchedules(el) {
       <td class="wrap">${esc(isImg ? sc.device : sc.source)}</td>
       <td>${isImg ? "—" : modeBadge(sc.mode)}</td>
       <td>${sc.host ? esc(sc.host) : "本机"}</td>
-      <td>${sc.retain_keep ? sc.retain_keep + " 份" : "—"}</td>
+      <td>${retainText(sc)}</td>
       <td>${esc(when)}</td>
       <td><span class="badge ${sc.enabled ? "done" : "plain"}">${sc.enabled ? "启用" : "停用"}</span></td>
       <td>${fmtTime(sc.last_run)}</td>
-      <td><button data-toggle="${esc(sc.id)}" data-on="${sc.enabled ? "0" : "1"}">${sc.enabled ? "停用" : "启用"}</button>
+      <td>${!isImg && !sc.host ? `<button data-preview="${esc(sc.id)}">模拟</button>` : ""}
+          <button data-toggle="${esc(sc.id)}" data-on="${sc.enabled ? "0" : "1"}">${sc.enabled ? "停用" : "启用"}</button>
           <button data-del="${esc(sc.id)}">删除</button></td></tr>`;
   }).join("");
   el.innerHTML = `<div class="panel"><h3>定时备份策略 <span class="muted">${schedules.length} 条</span>
@@ -426,6 +439,9 @@ async function renderSchedules(el) {
     ${schedules.length ? wrap(`<table><thead><tr><th>名称</th><th>类型</th><th>目标</th><th>模式</th><th>执行主机</th><th>保留</th><th>周期</th><th>状态</th><th>上次执行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`)
       : `<div class="empty">${ICON_EMPTY}<p>暂无策略。点击"新建策略"让文件备份或整机镜像备份自动跑起来。</p></div>`}</div>`;
   $("#btn-new-sched").onclick = newSchedDialog;
+  document.querySelectorAll("[data-preview]").forEach((b) => {
+    b.onclick = () => showSchedulePreview(b.dataset.preview);
+  });
   document.querySelectorAll("[data-toggle]").forEach((b) => {
     b.onclick = async () => {
       try {
@@ -445,6 +461,21 @@ async function renderSchedules(el) {
     };
   });
 }
+// showSchedulePreview 模拟保留策略：列出将删除的恢复点（不执行）。
+async function showSchedulePreview(id) {
+  try {
+    const r = await api(`/api/schedules/${encodeURIComponent(id)}/preview`, { method: "POST", body: "{}" });
+    const rows = (r.would_delete || []).map((s) =>
+      `<tr><td class="mono">${esc(s.id)}</td><td>${fmtTime(s.time)}</td><td>${modeName(s.mode)}</td>
+       <td>${esc(s.tag || "")}</td><td class="num">${fmtNum(s.files)}</td><td class="num">${fmtBytes(s.raw_size)}</td></tr>`).join("");
+    openModal("保留策略模拟", `
+      <div class="kv"><b>备份源</b><span class="wrap">${esc(r.source)}</span><b>规则</b><span>${esc(r.summary)}</span>
+      <b>结果</b><span>共 ${r.total} 个恢复点，保留 ${r.kept} 个，<span class="error">将删除 ${(r.would_delete || []).length} 个</span></span></div>
+      ${rows ? `<h4>将删除（实际执行发生在下次策略运行时）</h4>${wrap(`<table><thead><tr><th>快照ID</th><th>时间</th><th>模式</th><th>标签</th><th class="num">文件数</th><th class="num">原始大小</th></tr></thead><tbody>${rows}</tbody></table>`)}`
+        : `<p class="muted">当前没有会被删除的恢复点。</p>`}`);
+  } catch (e) { toast(e.message, true); }
+}
+
 async function newSchedDialog() {
   const hosts = await hostOptions(true);
   openModal("新建定时策略", `
@@ -465,9 +496,16 @@ async function newSchedDialog() {
     </div>
     <label class="field"><span>执行主机</span><select id="m-shost">${hosts}</select></label>
     <div id="m-retain-wrap">
-      <label class="field"><span>保留份数（0 = 不限）</span><input id="m-retain" type="number" value="0" min="0"></label>
-      <p class="muted">本机文件备份每次执行后，只保留该备份源最近 N 个恢复点，
-      更旧的自动删除并回收空间。</p>
+      <label class="field"><span>保留最近 N 份</span><input id="m-retain" type="number" value="0" min="0"></label>
+      <div class="grid">
+        <label class="field"><span>每日</span><input id="m-kd" type="number" value="0" min="0"></label>
+        <label class="field"><span>每周</span><input id="m-kw" type="number" value="0" min="0"></label>
+        <label class="field"><span>每月</span><input id="m-km" type="number" value="0" min="0"></label>
+        <label class="field"><span>每年</span><input id="m-ky" type="number" value="0" min="0"></label>
+      </div>
+      <p class="muted">GFS 分级保留：每条规则在各自时间桶内只留最新一份、最多留最近 K 个桶
+      （空桶不占名额）；恢复点被任一规则选中即存活，多余的自动删除并回收空间。
+      0 = 不启用；仅对本机文件备份生效。保存后可在列表行点「模拟」预览将删除哪些。</p>
     </div>
     <label class="field"><span>标签（可选）</span><input id="m-tag"></label>
     <label class="field"><span>触发方式</span>
@@ -506,7 +544,13 @@ async function newSchedDialog() {
     }
     const host = $("#m-shost").value;
     if (host) body.host = host;
-    else if (body.type !== "image") body.retain_keep = parseInt($("#m-retain").value, 10) || 0;
+    else if (body.type !== "image") {
+      body.retain_keep = parseInt($("#m-retain").value, 10) || 0;
+      body.keep_daily = parseInt($("#m-kd").value, 10) || 0;
+      body.keep_weekly = parseInt($("#m-kw").value, 10) || 0;
+      body.keep_monthly = parseInt($("#m-km").value, 10) || 0;
+      body.keep_yearly = parseInt($("#m-ky").value, 10) || 0;
+    }
     if ($("#m-trig").value === "interval") body.interval_sec = (parseInt($("#m-min").value, 10) || 0) * 60;
     else body.daily_at = $("#m-time").value.trim();
     try {
@@ -610,6 +654,7 @@ async function renderNotify(el) {
     <div class="panel"><h3>通知设置</h3>
       <label class="check"><input type="checkbox" id="n-enabled" ${c.enabled ? "checked" : ""}> 启用通知</label>
       <label class="check"><input type="checkbox" id="n-success" ${c.notify_on_success ? "checked" : ""}> 任务成功也发送（缺省只在失败/告警时发送）</label>
+      <label class="field"><span>磁盘水位告警阈值（仓库所在盘使用 %，0 = 关闭）</span><input id="n-disk" type="number" value="${c.disk_alert_percent || 0}" min="0" max="100"></label>
       <h4>Webhook（HTTP 回调）</h4>
       <label class="field"><span>回调 URL</span><input id="n-wh-url" value="${esc(wh.url || "")}" placeholder="例如 https://example.com/hooks/backup（事件以 JSON POST）"></label>
       <h4>邮件（SMTP）</h4>
@@ -634,7 +679,11 @@ async function renderNotify(el) {
     </div>`;
   $("#n-smtp-tls").value = em.tls_mode || "";
   const collect = () => {
-    const body = { enabled: $("#n-enabled").checked, notify_on_success: $("#n-success").checked };
+    const body = {
+      enabled: $("#n-enabled").checked,
+      notify_on_success: $("#n-success").checked,
+      disk_alert_percent: parseInt($("#n-disk").value, 10) || 0,
+    };
     const url = $("#n-wh-url").value.trim();
     if (url) body.webhook = { url };
     const host = $("#n-smtp-host").value.trim();

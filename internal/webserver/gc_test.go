@@ -107,19 +107,20 @@ func TestWebApplyRetention(t *testing.T) {
 		t.Fatalf("应有 3 个快照: %d %v", len(list), err)
 	}
 
-	if n := srv.applyRetention(src, 2); n != 1 {
+	keepLast := retentionPolicy{KeepLast: 2}
+	if n, _ := srv.applyRetentionPolicy(src, keepLast); n != 1 {
 		t.Fatalf("keep=2 应删 1 份，实际 %d", n)
 	}
 	list, _ = srv.repo.ListSnapshots()
 	if len(list) != 2 {
 		t.Fatalf("应剩 2 个快照: %d", len(list))
 	}
-	// 边界：keep=0 不限；keep 大于现有数不删
-	if n := srv.applyRetention(src, 0); n != 0 {
-		t.Fatalf("keep=0 不应删除: %d", n)
+	// 边界：空策略不限；keep 大于现有数不删
+	if n, _ := srv.applyRetentionPolicy(src, retentionPolicy{}); n != 0 {
+		t.Fatal("空策略不应删除")
 	}
-	if n := srv.applyRetention(src, 9); n != 0 {
-		t.Fatalf("keep=9 不应删除: %d", n)
+	if n, _ := srv.applyRetentionPolicy(src, retentionPolicy{KeepLast: 9}); n != 0 {
+		t.Fatal("keep=9 不应删除")
 	}
 
 	// 被删快照的独有块成为孤儿，可被 GC 回收

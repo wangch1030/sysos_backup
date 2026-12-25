@@ -26,6 +26,9 @@ type Config struct {
 	Enabled bool `json:"enabled"`
 	// NotifyOnSuccess 为 true 时任务成功也发通知（缺省只发失败）。
 	NotifyOnSuccess bool `json:"notify_on_success,omitempty"`
+	// DiskAlertPercent 是仓库磁盘水位告警阈值（使用百分比，0=关闭）。
+	// 越过阈值时产生 capacity 告警并经渠道外发；带迟滞防抖。
+	DiskAlertPercent int `json:"disk_alert_percent,omitempty"`
 	// Webhook 与 Email 至少配置一个才有意义；都为 nil 时 Send 报错。
 	Webhook *Webhook `json:"webhook,omitempty"`
 	Email   *Email   `json:"email,omitempty"`
