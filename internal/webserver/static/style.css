@@ -86,6 +86,8 @@ button { padding: 7px 14px; border: 1px solid var(--line); border-radius: 8px; b
 button:hover { border-color: #c9d1dc; color: var(--ink); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.primary:hover { background: #2746b8; }
+button.danger { background: var(--err-soft); border-color: var(--err-soft); color: var(--err); }
+button.danger:hover { border-color: var(--err); }
 button.ghost { background: transparent; }
 button:disabled { opacity: .5; cursor: not-allowed; }
 input, select { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px;

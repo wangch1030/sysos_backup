@@ -22,7 +22,9 @@ sysos_backup 是一个用 Go 编写的内容寻址（content-addressed）备份�
 - **安全恢复**：恢复点即完整视图，恢复时逐块校验完整性；路径越界防护、
   符号链接/目录联接防写穿，被篡改的快照元数据会被拒绝。
 - **数据可靠**：写入全部原子落盘（临时文件 + fsync + rename），断电不会
-  产生半截文件；`verify` 可随时校验仓库或单个恢复点的完整性。
+  产生半截文件；`verify`/`image-verify` 可随时校验仓库或单个恢复点。
+- **空间治理**：恢复点删除（delete/image-delete）+ 孤儿块回收（gc，
+  mark-and-sweep）+ 调度保留策略（只留最近 N 份，自动清理）。
 - **纯 Go、无 cgo**：单一二进制，Windows / Linux / macOS / BSD 交叉编译友好。
 
 ## 快速开始
@@ -51,6 +53,10 @@ go build -o sysos_backup ./cmd/sysos_backup
 ./sysos_backup verify /path/to/repo -pass-file ./passphrase.txt
 ./sysos_backup stats /path/to/repo -pass-file ./passphrase.txt
 ./sysos_backup key-export /path/to/repo -pass-file ./passphrase.txt -out key.txt  # 密钥离线保管
+
+# 恢复点管理（删除只移除文档；gc 才物理回收孤儿块）
+./sysos_backup delete /path/to/repo <快照ID> -pass-file ./passphrase.txt
+./sysos_backup gc /path/to/repo -dry-run -pass-file ./passphrase.txt  # 先统计；去 -dry-run 实删
 ```
 
 运行测试：
@@ -91,7 +97,8 @@ go test ./...
 - [x] 镜像完整性校验（CLI image-verify + 控制台）
 - [x] 恢复指南：四种恢复场景 + 裸机还原与引导修复（docs/recovery.md）
 - [ ] 恢复介质 ISO（定制 WinPE / Linux，内置工具一键还原）
-- [ ] pack 打包 + 垃圾回收 + 快照删除
+- [x] 恢复点删除 + 孤儿块回收（GC）+ 调度保留策略（retain N 份）
+- [ ] pack 打包（小块合并为大文件，降低 inode/目录项开销）
 - [ ] 不可变存储（append-only）
 
 欢迎通过 issue 讨论与贡献，见 [CONTRIBUTING.md](CONTRIBUTING.md)。

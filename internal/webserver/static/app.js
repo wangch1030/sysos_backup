@@ -166,7 +166,7 @@ function alertTable(list) {
 
 /* ---------- 任务 ---------- */
 function kindName(k) {
-  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复", "image-verify": "镜像校验" }[k] || k;
+  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复", "image-verify": "镜像校验", gc: "孤儿块回收" }[k] || k;
 }
 function statusName(s) { return { running: "运行中", done: "完成", error: "失败" }[s] || s; }
 function progressCell(t) {
@@ -245,8 +245,16 @@ async function showSnapshot(id) {
       ${errs ? `<h4>读取失败（${s.errors.length}）</h4><ul class="error">${errs}</ul>` : ""}
       <h4>文件清单${d.files_truncated ? "（前 500 条）" : ""}</h4>
       ${wrap(`<table><thead><tr><th>路径</th><th class="num">大小</th><th>修改时间</th><th class="num">块数</th></tr></thead><tbody>${files}</tbody></table>`)}`,
-      `<button class="primary" id="m-restore">恢复此快照…</button>`);
+      `<button id="m-del-snap" class="danger">删除恢复点</button><button class="primary" id="m-restore">恢复此快照…</button>`);
     $("#m-restore").onclick = () => restoreDialog(s.id);
+    $("#m-del-snap").onclick = async () => {
+      if (!confirm(`确认删除快照 ${s.id}？其块将成为孤儿块，运行 GC 前数据仍在盘上。`)) return;
+      try {
+        await api("/api/snapshots/" + encodeURIComponent(s.id), { method: "DELETE" });
+        closeModal(); toast("快照已删除；GC 清理可回收空间");
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
   } catch (e) { toast(e.message, true); }
 }
 function restoreDialog(snapID) {
@@ -338,13 +346,22 @@ async function showImage(id) {
       <b>块</b><span>新增 ${fmtNum(st.chunks_new)} / 复用 ${fmtNum(st.chunks_reused)}，落盘 ${fmtBytes(st.bytes_stored)}</span></div>
       ${notes ? `<h4>注记</h4><ul>${notes}</ul>` : ""}
       <h4>分区</h4>${wrap(`<table><thead><tr><th>#</th><th>范围</th><th>类型</th><th>名称</th><th>采集器</th></tr></thead><tbody>${parts || `<tr><td colspan="5" class="muted">无分区表（全盘扫描）</td></tr>`}</tbody></table>`)}`,
-      `${remote ? "" : `<button id="m-img-verify">校验完整性</button>`}<button class="primary" id="m-img-restore">恢复此镜像…</button>`);
+      `${remote ? "" : `<button id="m-img-verify">校验完整性</button><button id="m-img-del" class="danger">删除镜像</button>`}<button class="primary" id="m-img-restore">恢复此镜像…</button>`);
     $("#m-img-restore").onclick = () => imageRestoreDialog(m.id, !!remote);
     const vBtn = $("#m-img-verify");
     if (vBtn) vBtn.onclick = async () => {
       try {
         await api("/api/image-verifies", { method: "POST", body: JSON.stringify({ image_id: m.id }) });
         closeModal(); toast("镜像校验任务已创建"); setView("tasks");
+      } catch (e) { toast(e.message, true); }
+    };
+    const dBtn = $("#m-img-del");
+    if (dBtn) dBtn.onclick = async () => {
+      if (!confirm(`确认删除镜像 ${m.id}？其块将成为孤儿块，运行 GC 前数据仍在盘上。`)) return;
+      try {
+        await api("/api/images/" + encodeURIComponent(m.id), { method: "DELETE" });
+        closeModal(); toast("镜像已删除；运行 GC 清理可回收空间");
+        render();
       } catch (e) { toast(e.message, true); }
     };
   } catch (e) { toast(e.message, true); }
@@ -395,6 +412,7 @@ async function renderSchedules(el) {
       <td class="wrap">${esc(isImg ? sc.device : sc.source)}</td>
       <td>${isImg ? "—" : modeBadge(sc.mode)}</td>
       <td>${sc.host ? esc(sc.host) : "本机"}</td>
+      <td>${sc.retain_keep ? sc.retain_keep + " 份" : "—"}</td>
       <td>${esc(when)}</td>
       <td><span class="badge ${sc.enabled ? "done" : "plain"}">${sc.enabled ? "启用" : "停用"}</span></td>
       <td>${fmtTime(sc.last_run)}</td>
@@ -403,7 +421,7 @@ async function renderSchedules(el) {
   }).join("");
   el.innerHTML = `<div class="panel"><h3>定时备份策略 <span class="muted">${schedules.length} 条</span>
       <button class="primary" id="btn-new-sched">＋ 新建策略</button></h3>
-    ${schedules.length ? wrap(`<table><thead><tr><th>名称</th><th>类型</th><th>目标</th><th>模式</th><th>执行主机</th><th>周期</th><th>状态</th><th>上次执行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`)
+    ${schedules.length ? wrap(`<table><thead><tr><th>名称</th><th>类型</th><th>目标</th><th>模式</th><th>执行主机</th><th>保留</th><th>周期</th><th>状态</th><th>上次执行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`)
       : `<div class="empty">${ICON_EMPTY}<p>暂无策略。点击"新建策略"让文件备份或整机镜像备份自动跑起来。</p></div>`}</div>`;
   $("#btn-new-sched").onclick = newSchedDialog;
   document.querySelectorAll("[data-toggle]").forEach((b) => {
@@ -444,6 +462,11 @@ async function newSchedDialog() {
       <p class="muted">运行中的系统做镜像属崩溃一致性，建议配合快照或停机窗口。</p>
     </div>
     <label class="field"><span>执行主机</span><select id="m-shost">${hosts}</select></label>
+    <div id="m-retain-wrap">
+      <label class="field"><span>保留份数（0 = 不限）</span><input id="m-retain" type="number" value="0" min="0"></label>
+      <p class="muted">本机文件备份每次执行后，只保留该备份源最近 N 个恢复点，
+      更旧的自动删除并回收空间。</p>
+    </div>
     <label class="field"><span>标签（可选）</span><input id="m-tag"></label>
     <label class="field"><span>触发方式</span>
       <select id="m-trig"><option value="interval">固定间隔</option><option value="daily">每日定点</option></select></label>
@@ -454,8 +477,15 @@ async function newSchedDialog() {
     const isImg = $("#m-stype").value === "image";
     $("#m-file-fields").classList.toggle("hidden", isImg);
     $("#m-image-fields").classList.toggle("hidden", !isImg);
+    syncRetain();
+  };
+  const syncRetain = () => {
+    // 保留份数仅对本机文件备份有意义
+    const show = $("#m-stype").value !== "image" && !$("#m-shost").value;
+    $("#m-retain-wrap").classList.toggle("hidden", !show);
   };
   $("#m-stype").onchange = syncType;
+  $("#m-shost").onchange = syncRetain;
   syncType();
   $("#m-trig").onchange = () => {
     $("#m-interval").classList.toggle("hidden", $("#m-trig").value !== "interval");
@@ -474,6 +504,7 @@ async function newSchedDialog() {
     }
     const host = $("#m-shost").value;
     if (host) body.host = host;
+    else if (body.type !== "image") body.retain_keep = parseInt($("#m-retain").value, 10) || 0;
     if ($("#m-trig").value === "interval") body.interval_sec = (parseInt($("#m-min").value, 10) || 0) * 60;
     else body.daily_at = $("#m-time").value.trim();
     try {
@@ -622,6 +653,12 @@ $("#btn-image-backup").onclick = async () => {
       closeModal(); setView("tasks");
     } catch (e) { toast(e.message, true); }
   };
+};
+$("#btn-gc").onclick = () => {
+  if (!confirm("GC 将物理删除未被任何恢复点引用的孤儿块（删除恢复点后空间不会自动释放）。\n确认当前没有正在运行的备份任务？")) return;
+  api("/api/gc", { method: "POST", body: JSON.stringify({}) }).then(() => {
+    toast("GC 任务已创建"); setView("tasks");
+  }).catch((e) => toast(e.message, true));
 };
 $("#btn-verify").onclick = () => {
   openModal("完整性校验", `

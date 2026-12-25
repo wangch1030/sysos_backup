@@ -65,6 +65,12 @@ func main() {
 		err = cmdImageRestore(os.Args[2:])
 	case "image-verify":
 		err = cmdImageVerify(os.Args[2:])
+	case "delete":
+		err = cmdDelete(os.Args[2:])
+	case "image-delete":
+		err = cmdImageDelete(os.Args[2:])
+	case "gc":
+		err = cmdGC(os.Args[2:])
 	case "verify":
 		err = cmdVerify(os.Args[2:])
 	case "stats":
@@ -131,6 +137,11 @@ Web 控制台:
   sysos_backup web serve <仓库目录> [--addr 127.0.0.1:8080]          控制台（总览/快照/镜像/任务/调度/主机）
         [--mtls-addr :8443 --server-dir 服务目录]                    同进程启用 agent 接入与任务编排
                                                                      （主机页可签发凭据并下载 agent 接入包）
+
+恢复点管理:
+  sysos_backup delete <仓库目录> <快照ID>                           删除快照（块成孤儿，gc 后回收）
+  sysos_backup image-delete <仓库目录> <镜像ID>                     删除镜像恢复点
+  sysos_backup gc <仓库目录> [-dry-run]                             回收孤儿块（勿与备份并发）
 
 通用:
   sysos_backup verify <仓库目录> [快照ID]                           校验完整性（缺省校验全部块）
@@ -557,6 +568,85 @@ func cmdImageVerify(args []string) error {
 	fmt.Printf("校验完成，耗时 %s\n", time.Since(start).Round(time.Millisecond))
 	if bad > 0 {
 		return fmt.Errorf("有 %d 个镜像校验未通过", bad)
+	}
+	return nil
+}
+
+// cmdDelete 删除一个快照恢复点（块成为孤儿，gc 后才物理回收）。
+func cmdDelete(args []string) error {
+	fs := flag.NewFlagSet("delete", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("用法: sysos_backup delete <仓库目录> <快照ID>")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if err := repo.DeleteSnapshot(fs.Arg(1)); err != nil {
+		return err
+	}
+	fmt.Printf("快照 %s 已删除。其引用的块成为孤儿块——运行 `gc` 才会物理回收空间；\n", fs.Arg(1))
+	fmt.Println("在回收之前数据仍在盘上，误删可及时止损。")
+	return nil
+}
+
+// cmdImageDelete 删除一个镜像恢复点（语义同 delete）。
+func cmdImageDelete(args []string) error {
+	fs := flag.NewFlagSet("image-delete", flag.ExitOnError)
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("用法: sysos_backup image-delete <仓库目录> <镜像ID>")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if err := repo.DeleteImage(fs.Arg(1)); err != nil {
+		return err
+	}
+	fmt.Printf("镜像 %s 已删除。运行 `gc` 回收其孤儿块。\n", fs.Arg(1))
+	return nil
+}
+
+// cmdGC 回收孤儿块（mark-and-sweep）。
+func cmdGC(args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ExitOnError)
+	dryRun := fs.Bool("dry-run", false, "只统计不删除")
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup gc <仓库目录> [-dry-run]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	fmt.Println("注意：GC 不得与备份并发运行；请先确认没有进行中的备份任务。")
+	start := time.Now()
+	res, err := repo.GC(storage.GCOptions{DryRun: *dryRun})
+	if err != nil {
+		return err
+	}
+	verb := "可回收"
+	if !*dryRun {
+		verb = "已回收"
+	}
+	fmt.Printf("%s 孤儿块 %d 个，共 %s（扫描块文件 %d 个），耗时 %s\n",
+		verb, res.Orphans, human(res.FreedBytes), res.Scanned, time.Since(start).Round(time.Millisecond))
+	if *dryRun && res.Orphans > 0 {
+		fmt.Println("去掉 -dry-run 执行实际回收。")
+	}
+	for _, d := range res.Details {
+		fmt.Printf("  %s\n", d)
 	}
 	return nil
 }

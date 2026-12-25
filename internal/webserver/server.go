@@ -128,6 +128,10 @@ type Schedule struct {
 	Mode string `json:"mode,omitempty"`
 	// Host 是执行主机：空 = 本机；非空 = 派发到该在线 agent（整机/文件均支持）。
 	Host string `json:"host,omitempty"`
+	// RetainKeep 是保留份数（仅本机文件备份生效）：每次执行后只保留该备份源
+	// 最近 N 个恢复点，更旧的快照文档自动删除；0 = 不限制。
+	// 删除的块在保留回收或下次 GC 时物理释放。
+	RetainKeep int `json:"retain_keep,omitempty"`
 	// 二选一：IntervalSec（周期）或 DailyAt（每日 HH:MM，本地时区）
 	IntervalSec int    `json:"interval_sec,omitempty"`
 	DailyAt     string `json:"daily_at,omitempty"`
@@ -206,8 +210,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.authed(s.handleOverview))
 	mux.HandleFunc("GET /api/snapshots", s.authed(s.handleSnapshots))
 	mux.HandleFunc("GET /api/snapshots/{id}", s.authed(s.handleSnapshotDetail))
+	mux.HandleFunc("DELETE /api/snapshots/{id}", s.authed(s.handleDeleteSnapshot))
 	mux.HandleFunc("GET /api/images", s.authed(s.handleImages))
 	mux.HandleFunc("GET /api/images/{id}", s.authed(s.handleImageDetail))
+	mux.HandleFunc("DELETE /api/images/{id}", s.authed(s.handleDeleteImage))
+	mux.HandleFunc("POST /api/gc", s.authed(s.handleCreateGC))
 	mux.HandleFunc("GET /api/hosts", s.authed(s.handleHosts))
 	mux.HandleFunc("GET /api/tasks", s.authed(s.handleTasks))
 	mux.HandleFunc("GET /api/tasks/{id}", s.authed(s.handleTaskDetail))
@@ -705,6 +712,60 @@ func (s *Server) handleCreateImageVerify(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": id})
 }
 
+// handleDeleteSnapshot 删除本地快照恢复点。其块成为孤儿——运行 GC 前
+// 数据仍在盘上（误删可止损）。远程恢复点（agent 备份产生）由服务端
+// 管理，本入口不提供删除。
+func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.repo.DeleteSnapshot(id); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "note": "块已成孤儿，运行 GC 后才释放空间"})
+}
+
+// handleDeleteImage 删除本地镜像恢复点（语义同 handleDeleteSnapshot）。
+func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.repo.DeleteImage(id); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "note": "块已成孤儿，运行 GC 后才释放空间"})
+}
+
+// handleCreateGC 创建孤儿块回收任务（mark-and-sweep）。
+// 有备份任务在运行时拒绝：未提交文档的新块会被误判为孤儿。
+func (s *Server) handleCreateGC(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DryRun bool `json:"dry_run"`
+	}
+	_ = readJSON(r, &req) // 允许空 body
+	if !req.DryRun && s.gcBusyExcept("") {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "有备份任务正在运行，请等其完成后再回收（GC 不得与备份并发）",
+		})
+		return
+	}
+	target := "仓库（孤儿块回收）"
+	if req.DryRun {
+		target += " · 仅统计"
+	}
+	id := s.startTask("gc", target, "", func(t *Task) {
+		t.setProgress(-1, "GC 运行中：收集可达指纹 → 扫描 data/ …")
+		res, err := s.repo.GC(storage.GCOptions{DryRun: req.DryRun})
+		if err != nil {
+			t.fail(err)
+			return
+		}
+		t.finish(map[string]any{
+			"dry_run": res.DryRun, "scanned": res.Scanned, "orphans": res.Orphans,
+			"freed_bytes": res.FreedBytes, "deleted": res.Deleted, "details": res.Details,
+		})
+	})
+	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": id})
+}
+
 func (s *Server) handleCreateImageRestore(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ImageID  string `json:"image_id"`
@@ -865,16 +926,17 @@ func (s *Server) runDueSchedules(now time.Time) {
 		sc.LastRun = now.UnixNano()
 		kind, source, tag := "backup", sc.Source, sc.Tag
 		device, mode, host := sc.Device, sc.Mode, sc.Host
+		retain := sc.RetainKeep
 		if sc.Type == "image" {
 			kind = "image-backup"
 		}
 		sc.mu.Unlock()
-		s.runSchedule(kind, source, device, tag, mode, host)
+		s.runSchedule(kind, source, device, tag, mode, host, retain)
 	}
 }
 
 // runSchedule 执行一条到期策略：本机文件备份 / 本机镜像备份 / 派发到 agent。
-func (s *Server) runSchedule(kind, source, device, tag, mode, host string) {
+func (s *Server) runSchedule(kind, source, device, tag, mode, host string, retainKeep int) {
 	if host != "" {
 		params := wire.TaskMsg{Kind: kind, Source: source, Device: device, Tag: tag, Mode: mode}
 		target := host + ": " + source + device
@@ -907,8 +969,64 @@ func (s *Server) runSchedule(kind, source, device, tag, mode, host string) {
 			t.fail(err)
 			return
 		}
-		t.finish(map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats})
+		result := map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats}
+		// 保留策略：只留最近 N 份，多余的删除文档；空闲时顺带回收孤儿块。
+		if deleted := s.applyRetention(source, retainKeep); deleted > 0 {
+			result["retention_deleted"] = deleted
+			if !s.gcBusyExcept(t.ID) {
+				if gcRes, err := s.repo.GC(storage.GCOptions{}); err == nil {
+					result["gc_freed_bytes"] = gcRes.FreedBytes
+				}
+			}
+		}
+		t.finish(result)
 	})
+}
+
+// applyRetention 对一个备份源强制执行保留份数：保留最近 keep 个恢复点，
+// 更旧的快照文档删除（块成为孤儿，由随后的 GC 物理回收）。返回删除数。
+// keep <= 0 表示不限制。源路径按绝对路径匹配（与备份引擎记录一致）。
+func (s *Server) applyRetention(source string, keep int) int {
+	if keep <= 0 || source == "" {
+		return 0
+	}
+	abs, err := filepath.Abs(source)
+	if err != nil {
+		abs = source
+	}
+	list, err := s.repo.ListSnapshots() // 已按时间新→旧
+	if err != nil {
+		return 0
+	}
+	var match []storage.SnapshotInfo
+	for _, si := range list {
+		if si.Source == source || si.Source == abs {
+			match = append(match, si)
+		}
+	}
+	deleted := 0
+	for _, si := range match[min(keep, len(match)):] {
+		if s.repo.DeleteSnapshot(si.ID) == nil {
+			deleted++
+		}
+	}
+	return deleted
+}
+
+// gcBusyExcept 报告除 excludeID 外是否有"会写新块"的任务在运行
+// （文件/镜像备份）。有则 GC 必须回避：未提交文档的新块会被误判为孤儿。
+func (s *Server) gcBusyExcept(excludeID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.tasks {
+		if t.ID == excludeID || t.Status != "running" {
+			continue
+		}
+		if t.Kind == "backup" || t.Kind == "image-backup" {
+			return true
+		}
+	}
+	return false
 }
 
 func parseHHMM(s string) (int, int, bool) {
@@ -935,10 +1053,11 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		Name        string `json:"name"`
 		Source      string `json:"source"`
 		Tag         string `json:"tag"`
-		Type        string `json:"type"`   // ""/"file" 文件备份；"image" 整机镜像
-		Device      string `json:"device"` // Type=image 时必填
-		Mode        string `json:"mode"`   // 文件备份模式
-		Host        string `json:"host"`   // 执行主机（空=本机）
+		Type        string `json:"type"`        // ""/"file" 文件备份；"image" 整机镜像
+		Device      string `json:"device"`      // Type=image 时必填
+		Mode        string `json:"mode"`        // 文件备份模式
+		Host        string `json:"host"`        // 执行主机（空=本机）
+		RetainKeep  int    `json:"retain_keep"` // 保留份数（仅本机文件备份）
 		IntervalSec int    `json:"interval_sec"`
 		DailyAt     string `json:"daily_at"`
 	}
@@ -979,6 +1098,14 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "agent 编排未启用，不能派发到主机"})
 		return
 	}
+	if req.RetainKeep < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "retain_keep 不能为负"})
+		return
+	}
+	if req.Host != "" && req.RetainKeep > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "保留份数仅对本机备份生效，派发策略请勿设置"})
+		return
+	}
 	if req.IntervalSec <= 0 && req.DailyAt == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要 interval_sec 或 daily_at 之一"})
 		return
@@ -992,7 +1119,7 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	s.schedMu.Lock()
 	sc := &Schedule{ID: fmt.Sprintf("sch-%d", len(s.scheds)+1), Name: req.Name, Source: req.Source,
 		Tag: req.Tag, Type: kind, Device: req.Device, Mode: req.Mode, Host: req.Host,
-		IntervalSec: req.IntervalSec, DailyAt: req.DailyAt, Enabled: true}
+		RetainKeep: req.RetainKeep, IntervalSec: req.IntervalSec, DailyAt: req.DailyAt, Enabled: true}
 	s.scheds = append(s.scheds, sc)
 	s.persistSchedulesLocked()
 	s.schedMu.Unlock()
