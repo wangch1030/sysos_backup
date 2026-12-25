@@ -276,7 +276,7 @@ func TestEncryptedDeterministicChunkSeal(t *testing.T) {
 	for i := range key {
 		key[i] = byte(i)
 	}
-	cc, err := newChunkCipher(key)
+	cc, err := newChunkCipher(key, SchemeAESGCM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestEncryptedDeterministicChunkSeal(t *testing.T) {
 	// 换密钥 → 不同密文
 	key2 := bytes.Clone(key)
 	key2[0] ^= 0xFF
-	cc2, err := newChunkCipher(key2)
+	cc2, err := newChunkCipher(key2, SchemeAESGCM)
 	if err != nil {
 		t.Fatal(err)
 	}

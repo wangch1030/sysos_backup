@@ -50,6 +50,11 @@ type Config struct {
 	// 不存在则生成随机口令写入（0600）并打印一次。
 	PasswordFile string
 
+	// RepoPassFile / RepoKeyFile 是加密仓库的凭据（二选一）：
+	// 仓库启用静态加密时必须提供其一，否则控制台无法启动。
+	RepoPassFile string
+	RepoKeyFile  string
+
 	// AgentServer 非空时启用 agent 编排集成：主机接入（证书签发 +
 	// 下载包）、任务派发、远程恢复点展示。由 cmd 在启动内置 mTLS
 	// 服务（--mtls-addr/--server-dir）后注入。
@@ -98,6 +103,8 @@ type Server struct {
 	repo        *storage.Repo
 	version     string
 	password    string
+	passFile    string // 控制台登录口令文件路径（修改口令时写回）
+	pwMu        sync.RWMutex
 	agentServer *server.Server
 	notifier    *notify.Notifier
 
@@ -161,19 +168,52 @@ type Alert struct {
 
 // New 创建控制台服务。
 func New(cfg Config) (*Server, error) {
-	repo, err := storage.Open(cfg.RepoDir)
+	repo, err := openRepoWithCreds(cfg)
 	if err != nil {
 		return nil, err
 	}
-	pass, err := loadOrCreatePassword(cfg)
+	pass, passPath, err := loadOrCreatePassword(cfg)
 	if err != nil {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, repo: repo, version: version.Version, token: newToken(), tokenTime: time.Now(), agentServer: cfg.AgentServer}
 	s.password = pass
+	s.passFile = passPath
 	s.notifier = notify.New(loadNotifyConfig(cfg.RepoDir))
 	s.loadPersisted()
 	return s, nil
+}
+
+// openRepoWithCreds 打开本地仓库：加密仓库需要凭据（RepoPassFile/RepoKeyFile）。
+func openRepoWithCreds(cfg Config) (*storage.Repo, error) {
+	repo, err := storage.Open(cfg.RepoDir)
+	if errors.Is(err, storage.ErrRepoEncrypted) {
+		cred, cerr := repoCredential(cfg)
+		if cerr != nil {
+			return nil, fmt.Errorf("仓库已启用静态加密，需要凭据（--repo-pass-file 或 --repo-key-file）: %w", cerr)
+		}
+		return storage.OpenWithCredential(cfg.RepoDir, cred)
+	}
+	return repo, err
+}
+
+// repoCredential 从配置构造仓库凭据（密钥文件优先）。
+func repoCredential(cfg Config) (*storage.Credential, error) {
+	if cfg.RepoKeyFile != "" {
+		b, err := os.ReadFile(cfg.RepoKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		return storage.NewCredentialKey(strings.TrimSpace(string(b)))
+	}
+	if cfg.RepoPassFile != "" {
+		b, err := os.ReadFile(cfg.RepoPassFile)
+		if err != nil {
+			return nil, err
+		}
+		return storage.NewCredentialPassphrase(strings.TrimSpace(string(b)))
+	}
+	return nil, errors.New("需要 --repo-pass-file（口令文件）或 --repo-key-file（密钥文件）")
 }
 
 // loadNotifyConfig 读取通知配置（notify.json，0600，含邮件口令）。
@@ -193,29 +233,30 @@ func loadNotifyConfig(repoDir string) notify.Config {
 // password 字段（登录校验用）。
 // 声明在 Server 结构里会破坏上面字面量初始化顺序，这里用独立字段赋值。
 
-func loadOrCreatePassword(cfg Config) (string, error) {
+// loadOrCreatePassword 读取或生成控制台登录口令，返回（口令, 文件路径）。
+func loadOrCreatePassword(cfg Config) (string, string, error) {
 	path := cfg.PasswordFile
 	if path == "" {
 		path = filepath.Join(cfg.RepoDir, "web-password")
 	}
 	if b, err := os.ReadFile(path); err == nil {
 		if p := strings.TrimSpace(string(b)); p != "" {
-			return p, nil
+			return p, path, nil
 		}
 	} else if !os.IsNotExist(err) {
-		return "", err
+		return "", path, err
 	}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
-		return "", err
+		return "", path, err
 	}
 	pass := hex.EncodeToString(b)
 	if err := os.WriteFile(path, []byte(pass+"\n"), 0o600); err != nil {
-		return "", err
+		return "", path, err
 	}
 	log.Printf("Web 控制台初始密码已写入 %s：%s", path, pass)
-	log.Printf("请登录后立即修改口令文件；该文件权限 0600，请勿提交到代码仓库。")
-	return pass, nil
+	log.Printf("登录后可在控制台「设置」页修改口令；该文件权限 0600，请勿提交到代码仓库。")
+	return pass, path, nil
 }
 
 func newToken() string {
@@ -260,6 +301,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/notify", s.authed(s.handleGetNotify))
 	mux.HandleFunc("POST /api/notify", s.authed(s.handleSetNotify))
 	mux.HandleFunc("POST /api/notify/test", s.authed(s.handleTestNotify))
+	mux.HandleFunc("GET /api/settings", s.authed(s.handleGetSettings))
+	mux.HandleFunc("POST /api/login/passwd", s.authed(s.handleChangeLoginPassword))
+	mux.HandleFunc("POST /api/repo/passwd", s.authed(s.handleChangeRepoPassword))
 
 	// agent 编排（主机接入 / 任务派发 / 程序下载）
 	mux.HandleFunc("GET /api/agents", s.authed(s.handleAgents))
@@ -305,7 +349,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.password)) != 1 {
+	s.pwMu.RLock()
+	current := s.password
+	s.pwMu.RUnlock()
+	if subtle.ConstantTimeCompare([]byte(req.Password), []byte(current)) != 1 {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "口令错误"})
 		return
 	}
@@ -531,6 +578,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"version":         s.version,
 		"repo":            s.repo.Root(),
 		"encrypted":       s.repo.Encrypted(),
+		"cipher":          s.repo.CryptoScheme(),
 		"agents_enabled":  s.agentReady(),
 		"agent_mtls_addr": s.cfg.MTLSAddr,
 	})

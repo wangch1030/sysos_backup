@@ -83,7 +83,7 @@ func (r *Repo) overwriteSnapshotDoc(s *Snapshot) error {
 		return err
 	}
 	if r.Encrypted() {
-		if b, err = sealDoc(r.key, b); err != nil {
+		if b, err = sealDoc(r.key, b, r.cipherScheme()); err != nil {
 			return err
 		}
 	}

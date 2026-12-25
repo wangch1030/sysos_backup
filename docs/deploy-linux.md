@@ -64,7 +64,9 @@ systemctl status sysos-backup-server
 journalctl -u sysos-backup-server -f          # 日志（含首启生成的口令位置）
 ```
 
-**控制台口令**：首启生成于 `<仓库目录>/web-password`（0600）。登录后请把它和
+**控制台口令**：首启生成于 `<仓库目录>/web-password`（0600），登录后可在
+控制台「设置」页直接修改（仓库加密口令也在那里改——加密仓库启动控制台时
+需加 `--repo-pass-file` 或 `--repo-key-file` 提供凭据）。登录后请把它和
 `key-export` 导出的仓库密钥一起离线保存——**口令或密钥丢失，备份数据不可恢复**。
 
 ## 4. 对外提供控制台（可选）

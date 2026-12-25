@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/scrypt"
 )
 
@@ -32,13 +33,13 @@ import (
 // 快照时间。加密仓库在创建时决定，不做明文仓库的加密迁移。
 
 const (
-	// KeyLen 是仓库密钥长度（AES-256）。
+	// KeyLen 是仓库密钥长度（两种算法都用 256 位密钥）。
 	KeyLen = 32
 
 	// SaltLen 是 scrypt 盐的长度。
 	SaltLen = 32
 
-	// NonceLen 是 GCM nonce 长度。
+	// NonceLen 是 AEAD nonce 长度（AES-GCM 与 ChaCha20-Poly1305 都是 12 字节）。
 	NonceLen = 12
 
 	// MinPassphraseLen 是口令的最短长度。
@@ -46,7 +47,47 @@ const (
 
 	// chunkNonceDomain 是块 nonce 派生的域分隔符。
 	chunkNonceDomain = "sysos_backup/chunk-nonce/v1"
+
+	// SchemeAESGCM 是默认加密算法（AES-256-GCM，硬件加速普及）。
+	SchemeAESGCM = "aes-256-gcm"
+
+	// SchemeChacha20 是备选算法（ChaCha20-Poly1305，无 AES-NI 的设备上更快）。
+	SchemeChacha20 = "chacha20-poly1305"
 )
+
+// ValidScheme 报告加密算法名是否受支持（空串按默认 aes-256-gcm 处理）。
+func ValidScheme(scheme string) bool {
+	switch scheme {
+	case "", SchemeAESGCM, SchemeChacha20:
+		return true
+	}
+	return false
+}
+
+// normalizeScheme 把空串归一为默认算法。
+func normalizeScheme(scheme string) string {
+	if scheme == "" {
+		return SchemeAESGCM
+	}
+	return scheme
+}
+
+// newAEAD 按算法构造 AEAD。两种算法的密钥都是 32 字节、nonce 都是 12 字节，
+// 密文格式一致（nonce||ciphertext||tag），仅底层原语不同。
+func newAEAD(key []byte, scheme string) (cipher.AEAD, error) {
+	switch normalizeScheme(scheme) {
+	case SchemeAESGCM:
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewGCM(block)
+	case SchemeChacha20:
+		return chacha20poly1305.New(key)
+	default:
+		return nil, fmt.Errorf("storage: 不支持的加密算法 %q", scheme)
+	}
+}
 
 // ErrBadCredential 口令错误或密钥不符。
 var ErrBadCredential = errors.New("storage: 口令错误或密钥不符，无法解锁仓库")
@@ -60,7 +101,9 @@ type KDFParams struct {
 
 // CryptoConfig 是 config.json 中的加密配置；普通仓库无此字段。
 type CryptoConfig struct {
-	Scheme     string    `json:"scheme"`      // 固定 "aes-256-gcm"
+	// Scheme 是加密算法："aes-256-gcm"（默认/历史值，空串同义）或
+	// "chacha20-poly1305"。创建仓库时由 -cipher 决定，之后不可变。
+	Scheme     string    `json:"scheme"`
 	KDF        string    `json:"kdf"`         // 固定 "scrypt"
 	KDFParams  KDFParams `json:"kdf_params"`  // n=32768, r=8, p=1（约 32MiB 内存）
 	Salt       string    `json:"salt"`        // hex
@@ -95,8 +138,12 @@ func NewCredentialKey(hexKey string) (*Credential, error) {
 }
 
 // newCryptoConfig 生成新的加密配置：随机仓库密钥 + 随机盐，口令包裹入库。
-// 返回配置与仓库密钥。
-func newCryptoConfig(passphrase []byte) (*CryptoConfig, []byte, error) {
+// scheme 选择加密算法（空串 = 默认 aes-256-gcm）。返回配置与仓库密钥。
+func newCryptoConfig(passphrase []byte, scheme string) (*CryptoConfig, []byte, error) {
+	scheme = normalizeScheme(scheme)
+	if _, err := newAEAD(make([]byte, KeyLen), scheme); err != nil {
+		return nil, nil, err // 算法名合法性（用零密钥探测构造）
+	}
 	key := make([]byte, KeyLen)
 	if _, err := rand.Read(key); err != nil {
 		return nil, nil, err
@@ -110,16 +157,16 @@ func newCryptoConfig(passphrase []byte) (*CryptoConfig, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	wrapped, err := sealRandom(kdfKey, key)
+	wrapped, err := sealRandom(kdfKey, key, scheme)
 	if err != nil {
 		return nil, nil, err
 	}
-	keyCheck, err := sealRandom(key, keyCheckPlain)
+	keyCheck, err := sealRandom(key, keyCheckPlain, scheme)
 	if err != nil {
 		return nil, nil, err
 	}
 	cfg := &CryptoConfig{
-		Scheme:     "aes-256-gcm",
+		Scheme:     scheme,
 		KDF:        "scrypt",
 		KDFParams:  params,
 		Salt:       hex.EncodeToString(salt),
@@ -133,9 +180,10 @@ func newCryptoConfig(passphrase []byte) (*CryptoConfig, []byte, error) {
 // 无论哪条路径，都必须先用候选密钥解开 KeyCheck，凭据错误在这里就被拒绝，
 // 而不是留到后续读写时才以"解密失败"的形式冒出来。
 func unlockKey(cfg *CryptoConfig, cred *Credential) ([]byte, error) {
-	if cfg.Scheme != "aes-256-gcm" || cfg.KDF != "scrypt" {
+	if !ValidScheme(cfg.Scheme) || cfg.KDF != "scrypt" {
 		return nil, fmt.Errorf("storage: 不支持的加密配置 scheme=%s kdf=%s", cfg.Scheme, cfg.KDF)
 	}
+	scheme := normalizeScheme(cfg.Scheme)
 	if cfg.KeyCheck == "" {
 		return nil, fmt.Errorf("storage: config.json 缺少 key_check")
 	}
@@ -160,7 +208,7 @@ func unlockKey(cfg *CryptoConfig, cred *Credential) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if key, err = openRandom(kdfKey, wrapped); err != nil {
+		if key, err = openRandom(kdfKey, wrapped, scheme); err != nil {
 			return nil, ErrBadCredential
 		}
 	}
@@ -169,29 +217,26 @@ func unlockKey(cfg *CryptoConfig, cred *Credential) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storage: config.json 的 key_check 非法")
 	}
-	if plain, err := openRandom(key, check); err != nil || !bytes.Equal(plain, keyCheckPlain) {
+	if plain, err := openRandom(key, check, scheme); err != nil || !bytes.Equal(plain, keyCheckPlain) {
 		return nil, ErrBadCredential
 	}
 	return key, nil
 }
 
 // chunkCipher 对块与文档做加解密。
-// aes/cipher 的 GCM 实例可安全并发使用；hmac.Hash 不是，使用前 clone。
+// AEAD 实例可安全并发使用（两种算法皆是）；hmac.Hash 不是，使用前 clone。
 type chunkCipher struct {
-	aead cipher.AEAD
-	key  []byte
+	aead   cipher.AEAD
+	key    []byte
+	scheme string
 }
 
-func newChunkCipher(key []byte) (*chunkCipher, error) {
-	block, err := aes.NewCipher(key)
+func newChunkCipher(key []byte, scheme string) (*chunkCipher, error) {
+	aead, err := newAEAD(key, scheme)
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	return &chunkCipher{aead: aead, key: key}, nil
+	return &chunkCipher{aead: aead, key: key, scheme: normalizeScheme(scheme)}, nil
 }
 
 // chunkNonce 由明文指纹派生块的 nonce（合成 IV）：同一明文永远得到同一 nonce，
@@ -250,17 +295,17 @@ func (c *chunkCipher) openChunk(id string, blob []byte) ([]byte, error) {
 }
 
 // sealDoc 加密一段文档（快照元数据、密钥包裹），随机 nonce，返回 nonce||密文。
-func sealDoc(key, plaintext []byte) ([]byte, error) {
-	return sealRandom(key, plaintext)
+func sealDoc(key, plaintext []byte, scheme string) ([]byte, error) {
+	return sealRandom(key, plaintext, scheme)
 }
 
 // openDoc 解密 sealDoc 的输出。
-func openDoc(key, blob []byte) ([]byte, error) {
-	return openRandom(key, blob)
+func openDoc(key, blob []byte, scheme string) ([]byte, error) {
+	return openRandom(key, blob, scheme)
 }
 
-func sealRandom(key, plaintext []byte) ([]byte, error) {
-	cc, err := newChunkCipher(key)
+func sealRandom(key, plaintext []byte, scheme string) ([]byte, error) {
+	cc, err := newChunkCipher(key, scheme)
 	if err != nil {
 		return nil, err
 	}
@@ -275,8 +320,8 @@ func sealRandom(key, plaintext []byte) ([]byte, error) {
 	return blob, nil
 }
 
-func openRandom(key, blob []byte) ([]byte, error) {
-	cc, err := newChunkCipher(key)
+func openRandom(key, blob []byte, scheme string) ([]byte, error) {
+	cc, err := newChunkCipher(key, scheme)
 	if err != nil {
 		return nil, err
 	}

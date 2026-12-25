@@ -12,9 +12,12 @@ sysos_backup 是一个用 Go 编写的内容寻址（content-addressed）备份�
   分区内未分配的簇（含已删除文件的残留）——500G 盘只用 100G 的场景，采集
   与落盘都只针对有效数据；恢复默认 thin 写入，只回写有效块。
 - **自动去重 + 压缩**：块级全局去重，zstd 压缩，块级校验（SHA-256）。
-- **静态加密（可选）**：`init -crypto` 一条命令启用。AES-256-GCM，数据与
-  快照元数据（含路径、权限）落盘前全部加密；口令经 scrypt 解锁仓库密钥
-  （repokey 模式），密钥可导出离线保管；去重在加密仓库上照常工作。
+- **静态加密（可选）**：`init -crypto -pass-file 口令文件` 一条命令启用，
+  **口令自定义**、**算法可选**（AES-256-GCM 默认 / ChaCha20-Poly1305）。
+  数据与快照元数据（含路径、权限）落盘前全部加密；口令经 scrypt 解锁
+  仓库密钥（repokey 模式），密钥可导出离线保管；去重在加密仓库上照常
+  工作。口令可随时修改（`passwd` 或控制台「设置」页，只重包裹密钥、
+  不动数据）；控制台支持加密仓库（启动时提供口令/密钥凭据）。
 - **多机集中备份（server/agent）**：一台服务端集中存储，任意主机安装代理
   经 mTLS 接入；**服务端派发任务**——对任意主机做文件备份与整机镜像备份，
   也可把恢复点派发到**其他主机**恢复（异机恢复）；块与快照在客户端本地
@@ -42,8 +45,10 @@ go build -o sysos_backup ./cmd/sysos_backup
 
 # 明文仓库
 ./sysos_backup init /path/to/repo
-# 或静态加密仓库（数据与元数据加密，口令丢失即数据不可恢复）
+# 或静态加密仓库（口令自定义；数据与元数据加密，口令丢失即数据不可恢复）
 ./sysos_backup init /path/to/repo -crypto -pass-file ./passphrase.txt
+./sysos_backup init /path/to/repo -crypto -pass-file ./passphrase.txt -cipher chacha20-poly1305
+./sysos_backup passwd /path/to/repo -new-pass-file ./new-passphrase.txt -pass-file ./passphrase.txt  # 改口令（数据不动）
 
 ./sysos_backup backup /path/to/repo ~/data -tag first -pass-file ./passphrase.txt
 ./sysos_backup backup /path/to/repo ~/data -pass-file ./passphrase.txt   # 无变化时零读取零写入

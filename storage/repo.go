@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/scrypt"
 )
 
 const (
@@ -58,6 +62,12 @@ type Repo struct {
 	cfg  Config
 	key  []byte // 加密仓库的仓库密钥；未加密仓库为 nil
 
+	// encrypted/scheme 是打开时确定的不可变快照：加密热路径（块后缀、
+	// 加解密算法）读它们而不是 r.cfg，避免与 ChangePassphrase 的
+	// config 更新产生数据竞争。
+	encrypted bool
+	scheme    string // 归一化后的加密算法名（未加密为空）
+
 	// putLocks 按指纹前两位（16×16）分片。"检查是否已存在"与"落盘"必须在同一把锁内完成，
 	// 否则并发写入同一块时双方都会认为自己写入了新块。
 	putLocks [256]sync.Mutex
@@ -67,7 +77,13 @@ type Repo struct {
 }
 
 // Encrypted 报告仓库是否启用静态加密。
-func (r *Repo) Encrypted() bool { return r.cfg.Crypto != nil }
+func (r *Repo) Encrypted() bool { return r.encrypted }
+
+// CryptoScheme 返回加密算法名（未加密仓库返回空串）。
+func (r *Repo) CryptoScheme() string { return r.scheme }
+
+// cipherScheme 供文档/块加解密使用（未加密仓库不会走到）。
+func (r *Repo) cipherScheme() string { return r.scheme }
 
 // ErrRepoNotInit 仓库未初始化。
 var ErrRepoNotInit = errors.New("storage: 仓库未初始化或已损坏（缺少 config.json）")
@@ -77,15 +93,22 @@ func Init(root string) (*Repo, error) {
 	return initRepo(root, nil, nil)
 }
 
-// InitEncrypted 在 root 创建启用静态加密的仓库：生成随机仓库密钥，
-// 用口令（经 scrypt）包裹后写入 config.json（repokey 模式）。
+// InitEncrypted 在 root 创建启用静态加密的仓库（默认算法 AES-256-GCM）：
+// 生成随机仓库密钥，用口令（经 scrypt）包裹后写入 config.json（repokey 模式）。
 // 口令丢失即数据不可恢复，务必离线备份口令或用 ExportKey 导出密钥。
 func InitEncrypted(root string, passphrase string) (*Repo, error) {
+	return InitEncryptedWithScheme(root, passphrase, SchemeAESGCM)
+}
+
+// InitEncryptedWithScheme 创建加密仓库并选择算法：
+// SchemeAESGCM（默认）或 SchemeChacha20。算法在创建时决定，之后不可变
+// （换算法 = 新建仓库迁移，不做明文/密文仓库的在线转换）。
+func InitEncryptedWithScheme(root string, passphrase string, scheme string) (*Repo, error) {
 	cred, err := NewCredentialPassphrase(passphrase)
 	if err != nil {
 		return nil, err
 	}
-	cfgCrypto, key, err := newCryptoConfig(cred.Passphrase)
+	cfgCrypto, key, err := newCryptoConfig(cred.Passphrase, scheme)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +139,17 @@ func initRepo(root string, cfgCrypto *CryptoConfig, key []byte) (*Repo, error) {
 	if err := writeFileAtomic(root, "config.json", b); err != nil {
 		return nil, err
 	}
-	return &Repo{root: root, cfg: cfg, key: key, touched: map[string]struct{}{}}, nil
+	return newRepo(root, cfg, key), nil
+}
+
+// newRepo 组装 Repo 实例：加密属性取不可变快照。
+func newRepo(root string, cfg Config, key []byte) *Repo {
+	r := &Repo{root: root, cfg: cfg, key: key, touched: map[string]struct{}{}}
+	if cfg.Crypto != nil {
+		r.encrypted = true
+		r.scheme = normalizeScheme(cfg.Crypto.Scheme)
+	}
+	return r
 }
 
 // Open 打开已存在的仓库。加密仓库会返回 ErrRepoEncrypted；
@@ -177,7 +210,7 @@ func openRepo(root string, cred *Credential) (*Repo, error) {
 			return nil, err
 		}
 	}
-	return &Repo{root: root, cfg: cfg, key: key, touched: map[string]struct{}{}}, nil
+	return newRepo(root, cfg, key), nil
 }
 
 // ExportKey 校验凭据并返回仓库密钥的 hex 编码。
@@ -311,12 +344,74 @@ func (r *Repo) PutChunk(raw []byte) (string, int64, bool, error) {
 
 // cipher 返回加密仓库的加解密器；仅在加密仓库上调用。
 func (r *Repo) cipher() *chunkCipher {
-	cc, err := newChunkCipher(r.key)
+	cc, err := newChunkCipher(r.key, r.scheme)
 	if err != nil {
 		// 密钥来自 unlockKey 的成功校验，构造失败只可能是程序错误。
 		panic("storage: " + err.Error())
 	}
 	return cc
+}
+
+// ChangePassphrase 用新口令重新包裹仓库密钥（config.json 原子更新）。
+//
+// 仓库密钥与全部数据不变——换的只是"锁"，无需重加密任何块或文档；
+// 旧口令随之立即失效。salt 重新随机生成（同一口令两次修改得到不同 config）。
+func (r *Repo) ChangePassphrase(newPassphrase string) error {
+	if !r.encrypted {
+		return fmt.Errorf("storage: 仓库未启用静态加密，没有可修改的口令")
+	}
+	if utf8.RuneCountInString(newPassphrase) < MinPassphraseLen {
+		return fmt.Errorf("storage: 新口令至少 %d 个字符", MinPassphraseLen)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	params := r.cfg.Crypto.KDFParams
+	salt := make([]byte, SaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	kdfKey, err := scrypt.Key([]byte(newPassphrase), salt, params.N, params.R, params.P, KeyLen)
+	if err != nil {
+		return err
+	}
+	wrapped, err := sealRandom(kdfKey, r.key, r.scheme)
+	if err != nil {
+		return err
+	}
+	newCrypto := *r.cfg.Crypto
+	newCrypto.Salt = hex.EncodeToString(salt)
+	newCrypto.WrappedKey = hex.EncodeToString(wrapped)
+	updated := r.cfg
+	updated.Crypto = &newCrypto
+	b, err := json.MarshalIndent(updated, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(r.root, "config.json", b); err != nil {
+		return err
+	}
+	r.cfg = updated // scheme/key 不变，加密热路径不受影响
+	return nil
+}
+
+// VerifyPassphrase 校验口令能否解锁本仓库（不改变任何状态）。
+// 口令过短直接判否；scrypt 派生 + KeyCheck 解开即通过。
+func (r *Repo) VerifyPassphrase(p string) (bool, error) {
+	if !r.encrypted {
+		return true, nil
+	}
+	cred, err := NewCredentialPassphrase(p)
+	if err != nil {
+		return false, nil // 过短等输入问题：判否而不报错误状态
+	}
+	r.mu.Lock()
+	cryptoCfg := r.cfg.Crypto
+	r.mu.Unlock()
+	_, err = unlockKey(cryptoCfg, cred)
+	if err != nil {
+		return false, nil
+	}
+	return true, nil
 }
 
 // hexVal 返回十六进制小写字符的数值（0-15）。
@@ -416,7 +511,7 @@ func (r *Repo) SaveSnapshot(s *Snapshot) error {
 		return err
 	}
 	if r.Encrypted() {
-		b, err = sealDoc(r.key, b)
+		b, err = sealDoc(r.key, b, r.cipherScheme())
 		if err != nil {
 			return err
 		}
@@ -506,7 +601,7 @@ func (r *Repo) LoadSnapshot(id string) (*Snapshot, error) {
 		return nil, fmt.Errorf("storage: 快照不存在 %s: %w", id, err)
 	}
 	if r.Encrypted() {
-		b, err = openDoc(r.key, b)
+		b, err = openDoc(r.key, b, r.cipherScheme())
 		if err != nil {
 			return nil, fmt.Errorf("storage: 快照解密失败 %s: %w", id, err)
 		}

@@ -33,6 +33,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"golang.org/x/crypto/scrypt"
+
 	"sysos_backup/backup"
 	"sysos_backup/image"
 	"sysos_backup/internal/agentclient"
@@ -52,6 +54,8 @@ func main() {
 	switch os.Args[1] {
 	case "init":
 		err = cmdInit(os.Args[2:])
+	case "passwd":
+		err = cmdPasswd(os.Args[2:])
 	case "backup":
 		err = cmdBackup(os.Args[2:])
 	case "snapshots":
@@ -113,6 +117,8 @@ func usage() {
 
 文件备份:
   sysos_backup init <仓库目录> [-crypto -pass-file 口令文件]         初始化仓库（-crypto 启用静态加密）
+                          [-cipher aes-256-gcm|chacha20-poly1305]   加密算法（默认 aes-256-gcm）
+  sysos_backup passwd <仓库目录> -new-pass-file 文件 [-pass-file 旧]  修改仓库口令（只换锁不动数据）
   sysos_backup backup <仓库目录> <备份源目录> [-tag 标签]            执行备份（只写差异块）
                           [-mode full|incremental|differential]      完全 / 增量（缺省）/ 累计增量
   sysos_backup snapshots <仓库目录>                                 列出全部恢复点
@@ -137,7 +143,8 @@ server/agent（多机集中备份）:
   凭据参数：--host-id H --ca F --cert F --agent-key F --repo-key F（地址也可用 --addr 指定）
 
 Web 控制台:
-  sysos_backup web serve <仓库目录> [--addr 127.0.0.1:8080]          控制台（总览/快照/镜像/任务/调度/主机）
+  sysos_backup web serve <仓库目录> [--addr 127.0.0.1:8080]          控制台（总览/快照/镜像/任务/调度/主机/设置）
+        [--repo-pass-file 口令文件 | --repo-key-file 密钥文件]        加密仓库凭据（仓库启用静态加密时必填）
         [--mtls-addr :8443 --server-dir 服务目录]                    同进程启用 agent 接入与任务编排
                                                                      （主机页可签发凭据并下载 agent 接入包）
 
@@ -254,27 +261,32 @@ func fatalIf(err error) {
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	crypto := fs.Bool("crypto", false, "启用静态加密（数据与快照元数据落盘前加密）")
-	passFile := fs.String("pass-file", "", "口令文件（-crypto 时必填）")
+	passFile := fs.String("pass-file", "", "口令文件（-crypto 时必填；口令自行定义，至少 8 字符）")
+	cipher := fs.String("cipher", "aes-256-gcm", "加密算法: aes-256-gcm（默认）| chacha20-poly1305")
 	if err := parseCmdLine(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("用法: sysos_backup init <仓库目录> [-crypto -pass-file 口令文件]")
+		return fmt.Errorf("用法: sysos_backup init <仓库目录> [-crypto -pass-file 口令文件] [-cipher 算法]")
 	}
 	if *crypto {
 		if *passFile == "" {
 			return fmt.Errorf("启用 -crypto 时必须提供 -pass-file（口令丢失即数据不可恢复）")
 		}
+		if !storage.ValidScheme(*cipher) || *cipher == "" {
+			return fmt.Errorf("未知加密算法 %q（支持 aes-256-gcm / chacha20-poly1305）", *cipher)
+		}
 		b, err := os.ReadFile(*passFile)
 		if err != nil {
 			return err
 		}
-		repo, err := storage.InitEncrypted(fs.Arg(0), strings.TrimSpace(string(b)))
+		repo, err := storage.InitEncryptedWithScheme(fs.Arg(0), strings.TrimSpace(string(b)), *cipher)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("加密仓库已初始化: %s\n", repo.Root())
+		fmt.Printf("加密仓库已初始化: %s（算法 %s）\n", repo.Root(), repo.CryptoScheme())
 		fmt.Println("务必离线保管口令，并用 `sysos_backup key-export` 导出密钥至少两份异地保存：口令与密钥任一丢失，数据将无法恢复。")
+		fmt.Println("口令可随时用 `sysos_backup passwd` 修改（只换锁、不动数据）。")
 		return nil
 	}
 	repo, err := storage.Init(fs.Arg(0))
@@ -282,6 +294,39 @@ func cmdInit(args []string) error {
 		return err
 	}
 	fmt.Printf("仓库已初始化: %s\n", repo.Root())
+	return nil
+}
+
+// cmdPasswd 修改加密仓库口令：用新口令重新包裹仓库密钥（数据不动）。
+func cmdPasswd(args []string) error {
+	fs := flag.NewFlagSet("passwd", flag.ExitOnError)
+	newPassFile := fs.String("new-pass-file", "", "新口令文件（必填，至少 8 字符）")
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("用法: sysos_backup passwd <仓库目录> -new-pass-file 新口令文件 [-pass-file 旧口令文件]")
+	}
+	if *newPassFile == "" {
+		return fmt.Errorf("需要 -new-pass-file（新口令文件）")
+	}
+	repo, err := cred.open(fs.Arg(0)) // 旧凭据解锁
+	if err != nil {
+		return err
+	}
+	if !repo.Encrypted() {
+		return fmt.Errorf("仓库未启用静态加密，没有可修改的口令（init -crypto 创建才有）")
+	}
+	nb, err := os.ReadFile(*newPassFile)
+	if err != nil {
+		return err
+	}
+	if err := repo.ChangePassphrase(strings.TrimSpace(string(nb))); err != nil {
+		return err
+	}
+	fmt.Printf("仓库口令已修改: %s\n", repo.Root())
+	fmt.Println("旧口令立即失效；数据与仓库密钥未变，无需重传任何内容。请离线保存新口令。")
 	return nil
 }
 
@@ -953,15 +998,37 @@ func cmdServer(args []string) error {
 	case "keygen":
 		fs := flag.NewFlagSet("server keygen", flag.ExitOnError)
 		out := fs.String("out", "", "输出文件（缺省打印到 stdout 并写入服务目录 team.key）")
+		phraseFile := fs.String("phrase-file", "", "用自定义口令派生密钥（scrypt）；缺省为随机密钥（推荐）")
 		if err := parseCmdLine(fs, args[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return fmt.Errorf("用法: sysos_backup server keygen <服务目录> [--out 文件]")
+			return fmt.Errorf("用法: sysos_backup server keygen <服务目录> [--out 文件] [--phrase-file 口令文件]")
 		}
-		key := make([]byte, storage.KeyLen)
-		if _, err := rand.Read(key); err != nil {
-			return err
+		var key []byte
+		if *phraseFile != "" {
+			pb, err := os.ReadFile(*phraseFile)
+			if err != nil {
+				return err
+			}
+			phrase := strings.TrimSpace(string(pb))
+			if len([]rune(phrase)) < 8 {
+				return fmt.Errorf("口令至少 8 个字符")
+			}
+			// 口令派生：随机盐 + scrypt（与仓库 repokey 同一 KDF 参数）。
+			salt := make([]byte, 32)
+			if _, err := rand.Read(salt); err != nil {
+				return err
+			}
+			key, err = scrypt.Key([]byte(phrase), salt, 32768, 8, 1, storage.KeyLen)
+			if err != nil {
+				return err
+			}
+		} else {
+			key = make([]byte, storage.KeyLen)
+			if _, err := rand.Read(key); err != nil {
+				return err
+			}
 		}
 		hexKey := hex.EncodeToString(key)
 		target := *out
@@ -972,6 +1039,10 @@ func cmdServer(args []string) error {
 			return err
 		}
 		fmt.Printf("团队仓库密钥已写入 %s（权限 0600）\n", target)
+		if *phraseFile != "" {
+			fmt.Println("本密钥由自定义口令派生。注意：分发出去的 team.key 文件本身就是秘密——")
+			fmt.Println("拿到文件即可解密，口令只在派生这一步起作用；安全强度取决于文件保管。")
+		}
 		fmt.Println("该密钥用于远程备份的端到端加密：分发到所有 agent（--repo-key），一旦丢失，全部远程备份不可恢复。")
 		fmt.Println("请离线保存至少一份；不要提交到代码仓库。")
 		return nil
@@ -1261,6 +1332,8 @@ func cmdWeb(args []string) error {
 	passFile := fs.String("password-file", "", "控制台口令文件（缺省使用 <仓库目录>/web-password，不存在则生成）")
 	mtlsAddr := fs.String("mtls-addr", "", "内置 agent 接入服务监听地址（如 :8443；空=不启用）")
 	serverDir := fs.String("server-dir", "", "agent 接入服务目录（CA/证书/团队密钥/索引；启用 --mtls-addr 时必填）")
+	repoPassFile := fs.String("repo-pass-file", "", "加密仓库的口令文件（仓库启用静态加密时必填）")
+	repoKeyFile := fs.String("repo-key-file", "", "加密仓库的密钥文件（-repo-pass-file 的替代，二选一）")
 	if err := parseCmdLine(fs, args); err != nil {
 		return err
 	}
@@ -1296,6 +1369,7 @@ func cmdWeb(args []string) error {
 	}
 	srv, err := webserver.New(webserver.Config{
 		RepoDir: dir, Addr: *addr, PasswordFile: *passFile,
+		RepoPassFile: *repoPassFile, RepoKeyFile: *repoKeyFile,
 		AgentServer: agentSrv, MTLSAddr: *mtlsAddr,
 	})
 	if err != nil {

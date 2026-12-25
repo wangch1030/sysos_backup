@@ -117,11 +117,21 @@ v0.1 的已知取舍（有意为之，均有计划）：
 
 ## 6. 静态加密（storage/crypto.go）
 
-加密在创建仓库时决定（`sysos_backup init -crypto`），一经创建不可更改，也不做
-明文仓库的加密迁移。设计采用 repokey 模式（与 Borg/restic 等的公开设计同类），
+加密在创建仓库时决定（`sysos_backup init -crypto [-cipher 算法]`），算法一经
+创建不可更改，也不做明文仓库的加密迁移；**口令则可随时修改**（见下）。
+设计采用 repokey 模式（与 Borg/restic 等的公开设计同类），
 只用标准库与 golang.org/x/crypto：
 
-- **仓库密钥**：32 字节随机（AES-256）。
+- **仓库密钥**：32 字节随机（两种算法都用 256 位密钥）。
+- **算法可选**：`aes-256-gcm`（默认，硬件加速普及）或 `chacha20-poly1305`
+  （无 AES-NI 设备上更快）。两者 nonce 都是 12 字节、密文格式一致，
+  仅底层原语不同；远程 server/agent 链路固定 AES-256-GCM——所有 agent
+  必须产出同一密文，服务端去重才成立。
+- **口令修改**：`passwd`（CLI）或控制台「设置」页。实现是"重新包裹"：
+  新 salt + scrypt 派生新口令密钥 → 重新加密仓库密钥写入 config.json。
+  仓库密钥与全部数据不动，无需重传；旧口令立即失效。
+- **控制台与加密仓库**：`web serve` 支持加密仓库，启动时提供
+  `--repo-pass-file` / `--repo-key-file` 凭据；无凭据时启动失败并给出指引。
 - **口令解锁**：口令经 scrypt（N=32768, r=8, p=1，约 32MiB 内存）派生
   "口令密钥"，用它包裹仓库密钥存入 config.json；GCM 认证标签天然校验口令。
   config.json 另存一段"仓库密钥自包裹"的 KeyCheck，原始密钥凭据与口令

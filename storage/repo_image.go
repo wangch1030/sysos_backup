@@ -36,7 +36,7 @@ func (r *Repo) SaveImage(m *ImageMeta) error {
 		return err
 	}
 	if r.Encrypted() {
-		if b, err = sealDoc(r.key, b); err != nil {
+		if b, err = sealDoc(r.key, b, r.cipherScheme()); err != nil {
 			return err
 		}
 	}
@@ -113,7 +113,7 @@ func (r *Repo) LoadImage(id string) (*ImageMeta, error) {
 		return nil, fmt.Errorf("storage: 镜像不存在 %s: %w", id, err)
 	}
 	if r.Encrypted() {
-		if b, err = openDoc(r.key, b); err != nil {
+		if b, err = openDoc(r.key, b, r.cipherScheme()); err != nil {
 			return nil, fmt.Errorf("storage: 镜像解密失败 %s: %w", id, err)
 		}
 	}

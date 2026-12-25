@@ -14,8 +14,9 @@ const SUBS = {
   schedules: "定时备份策略",
   hosts: "主机接入（签发凭据 / 下载 agent）与在线状态",
   notify: "失败告警与成功通知的外发渠道",
+  settings: "加密状态与口令管理",
 };
-const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", schedules: "调度", hosts: "主机", notify: "通知" };
+const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", schedules: "调度", hosts: "主机", notify: "通知", settings: "设置" };
 
 /* ---------- 基础 ---------- */
 function esc(s) {
@@ -128,6 +129,7 @@ async function render() {
     else if (state.view === "schedules") await renderSchedules(el);
     else if (state.view === "hosts") await renderHosts(el);
     else if (state.view === "notify") await renderNotify(el);
+    else if (state.view === "settings") await renderSettings(el);
   } catch (e) {
     el.innerHTML = `<div class="panel"><div class="empty">${ICON_EMPTY}<p class="error">加载失败：${esc(e.message)}</p></div></div>`;
   }
@@ -747,6 +749,50 @@ async function renderNotify(el) {
       else toast("测试通知已发送，请查收各渠道");
     } catch (e) { toast("测试失败：" + e.message, true); }
   };
+}
+
+/* ---------- 设置（加密状态与口令管理） ---------- */
+async function renderSettings(el) {
+  const d = await api("/api/settings");
+  const encPanel = d.repo_encrypted
+    ? `<div class="kv"><b>静态加密</b><span><span class="badge done">已启用 · ${esc(d.repo_cipher || "aes-256-gcm")}</span></span>
+         <b>仓库目录</b><span class="wrap">${esc(d.repo_root)}</span></div>
+       <h4>修改仓库口令</h4>
+       <label class="field"><span>旧口令</span><input id="s-rp-old" type="password" autocomplete="current-password"></label>
+       <label class="field"><span>新口令（至少 8 字符）</span><input id="s-rp-new" type="password" autocomplete="new-password"></label>
+       <label class="field"><span>确认新口令</span><input id="s-rp-new2" type="password" autocomplete="new-password"></label>
+       <p><button class="primary" id="s-rp-go">修改仓库口令</button></p>
+       <p class="muted">修改口令只重新包裹仓库密钥——数据与密钥不变、无需重传，旧口令立即失效。
+       新口令请与仓库密钥一起离线保存。</p>`
+    : `<p class="muted">当前仓库未启用静态加密。启用需在创建仓库时指定：
+       <code>sysos_backup init &lt;目录&gt; -crypto -pass-file 口令文件 [-cipher 算法]</code>。
+       已存在的明文仓库不支持在线加密迁移（需要新建仓库并重新备份）。</p>`;
+  el.innerHTML = `
+    <div class="panel"><h3>仓库加密</h3>${encPanel}</div>
+    <div class="panel"><h3>控制台登录</h3>
+      <label class="field"><span>旧口令</span><input id="s-lp-old" type="password" autocomplete="current-password"></label>
+      <label class="field"><span>新口令（至少 8 字符）</span><input id="s-lp-new" type="password" autocomplete="new-password"></label>
+      <label class="field"><span>确认新口令</span><input id="s-lp-new2" type="password" autocomplete="new-password"></label>
+      <p><button class="primary" id="s-lp-go">修改登录口令</button></p>
+      <p class="muted">修改后立即生效（已登录会话不受影响）；口令文件位于仓库目录 web-password（0600）。</p>
+    </div>`;
+  const bindPass = (oldId, newId, new2Id, btnId, apiPath, doneMsg) => {
+    const btn = $(btnId);
+    if (!btn) return;
+    btn.onclick = async () => {
+      const o = $(oldId).value, n = $(newId).value, n2 = $(new2Id).value;
+      if (!o) { toast("请输入旧口令", true); return; }
+      if ([...n].length < 8) { toast("新口令至少 8 个字符", true); return; }
+      if (n !== n2) { toast("两次输入的新口令不一致", true); return; }
+      try {
+        await api(apiPath, { method: "POST", body: JSON.stringify({ old: o, new: n }) });
+        toast(doneMsg);
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+  };
+  bindPass("#s-rp-old", "#s-rp-new", "#s-rp-new2", "#s-rp-go", "/api/repo/passwd", "仓库口令已修改，请离线保存新口令");
+  bindPass("#s-lp-old", "#s-lp-new", "#s-lp-new2", "#s-lp-go", "/api/login/passwd", "登录口令已修改");
 }
 
 /* ---------- 新建动作 ---------- */
