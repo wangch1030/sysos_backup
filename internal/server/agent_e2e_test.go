@@ -161,6 +161,14 @@ func TestAgentFileBackupCrossHostRestore(t *testing.T) {
 	// ① 服务端派发文件备份到 host-a
 	backupTask := env.submitAndRun(t, "backup", "host-a", wire.TaskMsg{Source: srcA, Tag: "e2e"})
 	snapID := resultField(t, backupTask, "snapshot_id")
+	// 结果应携带 stats（控制台异常检测依赖它做基线对比）
+	var bres map[string]json.RawMessage
+	if err := json.Unmarshal(backupTask.Result, &bres); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bres["stats"]; !ok {
+		t.Fatal("备份结果应携带 stats 字段")
+	}
 
 	// ② 服务端把同一快照派发到 host-b 恢复（异机恢复）
 	dstB := filepath.Join(t.TempDir(), "restore")

@@ -122,6 +122,9 @@ type Server struct {
 	tick    time.Duration // 调度循环间隔（测试可调小）
 
 	capAlerted bool // 容量告警迟滞状态（仅调度循环 goroutine 访问）
+
+	anomalyMu   sync.Mutex                // 保护 anomalyHist
+	anomalyHist map[string][]anomalyEntry // 备份源 → 最近统计历史（异常检测基线）
 }
 
 // Schedule 是一条定时备份策略。
@@ -180,6 +183,7 @@ func New(cfg Config) (*Server, error) {
 	s.password = pass
 	s.passFile = passPath
 	s.notifier = notify.New(loadNotifyConfig(cfg.RepoDir))
+	s.anomalyHist = s.loadAnomalyHistory()
 	s.loadPersisted()
 	return s, nil
 }
@@ -687,6 +691,10 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 			t.fail(err)
 			return
 		}
+		s.recordBackupStats(req.Source, anomalyEntry{
+			FilesScanned: snap.Stats.FilesScanned, FilesChanged: snap.Stats.FilesChanged,
+			BytesScanned: snap.Stats.BytesScanned, BytesUploaded: snap.Stats.BytesUploaded,
+		}, req.Tag)
 		t.finish(map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats, "errors": snap.Errors})
 	})
 	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": id})
@@ -1145,6 +1153,10 @@ func (s *Server) runSchedule(kind, source, device, tag, mode, host string, polic
 			t.fail(err)
 			return
 		}
+		s.recordBackupStats(source, anomalyEntry{
+			FilesScanned: snap.Stats.FilesScanned, FilesChanged: snap.Stats.FilesChanged,
+			BytesScanned: snap.Stats.BytesScanned, BytesUploaded: snap.Stats.BytesUploaded,
+		}, tag)
 		result := map[string]any{"snapshot_id": snap.ID, "stats": snap.Stats}
 		// 保留策略（keep-last / GFS）：多余的恢复点删除文档；空闲时顺带回收孤儿块。
 		if deleted, delIDs := s.applyRetentionPolicy(source, policy); deleted > 0 {

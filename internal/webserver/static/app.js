@@ -171,7 +171,7 @@ function alertTable(list) {
 
 /* ---------- 任务 ---------- */
 function kindName(k) {
-  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复", "image-verify": "镜像校验", gc: "孤儿块回收", capacity: "容量告警" }[k] || k;
+  return { backup: "文件备份", restore: "恢复", verify: "校验", "image-backup": "镜像备份", "image-restore": "镜像恢复", "image-verify": "镜像校验", gc: "孤儿块回收", capacity: "容量告警", anomaly: "异常检测" }[k] || k;
 }
 
 // retainText 汇总一条策略的保留规则（表格展示）。
@@ -688,6 +688,12 @@ async function renderNotify(el) {
       <label class="check"><input type="checkbox" id="n-enabled" ${c.enabled ? "checked" : ""}> 启用通知</label>
       <label class="check"><input type="checkbox" id="n-success" ${c.notify_on_success ? "checked" : ""}> 任务成功也发送（缺省只在失败/告警时发送）</label>
       <label class="field"><span>磁盘水位告警阈值（仓库所在盘使用 %，0 = 关闭）</span><input id="n-disk" type="number" value="${c.disk_alert_percent || 0}" min="0" max="100"></label>
+      <h4>备份异常检测（勒索特征）</h4>
+      <label class="check"><input type="checkbox" id="n-anomaly" ${c.anomaly_enabled ? "checked" : ""}> 启用：变化率 / 备份体量突增时告警（与每个备份源的历史基线对比，需至少 2 条历史记录；只告警不阻断）</label>
+      <div class="grid">
+        <label class="field"><span>变化率阈值（0-1）</span><input id="n-an-ratio" type="number" step="0.05" min="0.05" max="1" value="${c.anomaly_change_ratio || 0.5}"></label>
+        <label class="field"><span>体量突增倍数</span><input id="n-an-mult" type="number" step="1" min="2" value="${c.anomaly_volume_mult || 5}"></label>
+      </div>
       <h4>Webhook（HTTP 回调）</h4>
       <label class="field"><span>回调 URL</span><input id="n-wh-url" value="${esc(wh.url || "")}" placeholder="例如 https://example.com/hooks/backup（事件以 JSON POST）"></label>
       <h4>邮件（SMTP）</h4>
@@ -716,6 +722,9 @@ async function renderNotify(el) {
       enabled: $("#n-enabled").checked,
       notify_on_success: $("#n-success").checked,
       disk_alert_percent: parseInt($("#n-disk").value, 10) || 0,
+      anomaly_enabled: $("#n-anomaly").checked,
+      anomaly_change_ratio: parseFloat($("#n-an-ratio").value) || 0.5,
+      anomaly_volume_mult: parseFloat($("#n-an-mult").value) || 5,
     };
     const url = $("#n-wh-url").value.trim();
     if (url) body.webhook = { url };

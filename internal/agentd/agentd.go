@@ -97,7 +97,16 @@ func execute(c *agentclient.Client, hostID string, key []byte, defaultRate int64
 		if err != nil {
 			return err
 		}
-		return result(map[string]any{"snapshot_id": snap.ID, "files": len(snap.Files)})
+		// stats 回传给控制台做异常检测（变化率/体量突增 = 勒索特征告警）。
+		return result(map[string]any{
+			"snapshot_id": snap.ID, "files": len(snap.Files),
+			"stats": map[string]any{
+				"files_scanned":  snap.Stats.FilesScanned,
+				"files_changed":  snap.Stats.FilesChanged,
+				"bytes_scanned":  snap.Stats.BytesScanned,
+				"bytes_uploaded": snap.Stats.BytesUploaded,
+			},
+		})
 
 	case "restore":
 		repo, err := newRepo("")

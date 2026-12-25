@@ -29,6 +29,12 @@ type Config struct {
 	// DiskAlertPercent 是仓库磁盘水位告警阈值（使用百分比，0=关闭）。
 	// 越过阈值时产生 capacity 告警并经渠道外发；带迟滞防抖。
 	DiskAlertPercent int `json:"disk_alert_percent,omitempty"`
+	// AnomalyEnabled 启用备份异常检测（勒索特征：变化率/体量突增告警）。
+	AnomalyEnabled bool `json:"anomaly_enabled,omitempty"`
+	// AnomalyChangeRatio 是变化率告警阈值（0-1；缺省 0.5）。
+	AnomalyChangeRatio float64 `json:"anomaly_change_ratio,omitempty"`
+	// AnomalyVolumeMult 是体量突增倍数（相对历史均值；缺省 5）。
+	AnomalyVolumeMult float64 `json:"anomaly_volume_mult,omitempty"`
 	// Webhook 与 Email 至少配置一个才有意义；都为 nil 时 Send 报错。
 	Webhook *Webhook `json:"webhook,omitempty"`
 	Email   *Email   `json:"email,omitempty"`

@@ -432,6 +432,12 @@ func (s *Server) dispatchToAgent(kind, host string, params wire.TaskMsg, target,
 			t.setProgress(got.Frac, got.Detail)
 			switch got.Status {
 			case "done":
+				// agent 备份结果里的统计进入异常检测（勒索特征告警）。
+				if kind == "backup" {
+					if e := statsFromAgentResult(got.Result); e != nil {
+						s.recordBackupStats(params.Source, *e, params.Tag)
+					}
+				}
 				t.finish(map[string]any{"agent_task_id": at.ID, "result": json.RawMessage(got.Result)})
 				return
 			case "error":
