@@ -28,6 +28,7 @@ import (
 
 	"sysos_backup/backup"
 	"sysos_backup/image"
+	"sysos_backup/internal/notify"
 	"sysos_backup/internal/server"
 	"sysos_backup/internal/version"
 	"sysos_backup/internal/wire"
@@ -98,6 +99,7 @@ type Server struct {
 	version     string
 	password    string
 	agentServer *server.Server
+	notifier    *notify.Notifier
 
 	token     string
 	tokenTime time.Time
@@ -161,8 +163,23 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, repo: repo, version: version.Version, token: newToken(), tokenTime: time.Now(), agentServer: cfg.AgentServer}
 	s.password = pass
+	s.notifier = notify.New(loadNotifyConfig(cfg.RepoDir))
 	s.loadPersisted()
 	return s, nil
+}
+
+// loadNotifyConfig 读取通知配置（notify.json，0600，含邮件口令）。
+// 不存在或损坏时返回零值（通知关闭）。
+func loadNotifyConfig(repoDir string) notify.Config {
+	var cfg notify.Config
+	b, err := os.ReadFile(filepath.Join(repoDir, "notify.json"))
+	if err != nil {
+		return cfg
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		log.Printf("notify.json 解析失败，通知按未启用处理")
+	}
+	return cfg
 }
 
 // password 字段（登录校验用）。
@@ -230,6 +247,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/schedules/{id}", s.authed(s.handleDeleteSchedule))
 	mux.HandleFunc("POST /api/schedules/{id}/toggle", s.authed(s.handleToggleSchedule))
 	mux.HandleFunc("GET /api/alerts", s.authed(s.handleAlerts))
+	mux.HandleFunc("GET /api/notify", s.authed(s.handleGetNotify))
+	mux.HandleFunc("POST /api/notify", s.authed(s.handleSetNotify))
+	mux.HandleFunc("POST /api/notify/test", s.authed(s.handleTestNotify))
 
 	// agent 编排（主机接入 / 任务派发 / 程序下载）
 	mux.HandleFunc("GET /api/agents", s.authed(s.handleAgents))
@@ -552,6 +572,9 @@ func (s *Server) startTask(kind, target, tag string, run func(t *Task)) string {
 		t.mu.Unlock()
 		if st == "error" {
 			s.addAlert(t.Kind, t.Target, errors.New(errStr))
+		} else if st == "done" {
+			// 成功通知受 NotifyOnSuccess 开关控制（缺省关闭）。
+			s.notifyAsync(notify.Event{Time: time.Now(), Level: "info", Kind: t.Kind, Target: t.Target, Message: "任务完成"})
 		}
 	}()
 	return id
@@ -1193,6 +1216,27 @@ func (s *Server) addAlert(kind, target string, err error) {
 	}
 	s.persistAlertsLocked()
 	s.schedMu.Unlock()
+	// 外部通知（webhook/邮件）异步分发；未启用时为零开销。
+	s.notifyAsync(notify.Event{
+		Time: time.Now(), Level: "error", Kind: kind, Target: target, Message: err.Error(),
+	})
+}
+
+// notifyAsync 按配置异步分发通知：失败告警总是发送（启用时），
+// 成功通知受 NotifyOnSuccess 开关控制。渠道错误只记日志，不影响主流程。
+func (s *Server) notifyAsync(ev notify.Event) {
+	cfg := s.notifier.Config()
+	if !cfg.Enabled {
+		return
+	}
+	if ev.Level != "error" && !cfg.NotifyOnSuccess {
+		return
+	}
+	go func() {
+		if err := s.notifier.Send(ev); err != nil {
+			log.Printf("通知分发失败（%s %s）: %v", ev.Level, ev.Kind, err)
+		}
+	}()
 }
 
 func (s *Server) persistSchedulesLocked() {

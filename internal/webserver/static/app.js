@@ -13,8 +13,9 @@ const SUBS = {
   tasks: "备份 / 恢复 / 校验任务的实时进度",
   schedules: "定时备份策略",
   hosts: "主机接入（签发凭据 / 下载 agent）与在线状态",
+  notify: "失败告警与成功通知的外发渠道",
 };
-const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", schedules: "调度", hosts: "主机" };
+const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", schedules: "调度", hosts: "主机", notify: "通知" };
 
 /* ---------- 基础 ---------- */
 function esc(s) {
@@ -126,6 +127,7 @@ async function render() {
     else if (state.view === "tasks") await renderTasks(el);
     else if (state.view === "schedules") await renderSchedules(el);
     else if (state.view === "hosts") await renderHosts(el);
+    else if (state.view === "notify") await renderNotify(el);
   } catch (e) {
     el.innerHTML = `<div class="panel"><div class="empty">${ICON_EMPTY}<p class="error">加载失败：${esc(e.message)}</p></div></div>`;
   }
@@ -595,6 +597,75 @@ function enrollDialog() {
         `<button id="m-done" class="primary">完成</button>`);
       $("#m-done").onclick = () => { closeModal(); renderHosts($("#content")); };
     } catch (e) { toast(e.message, true); }
+  };
+}
+
+/* ---------- 通知 ---------- */
+async function renderNotify(el) {
+  const d = await api("/api/notify");
+  const c = d.config || {};
+  const wh = c.webhook || {};
+  const em = c.email || {};
+  el.innerHTML = `
+    <div class="panel"><h3>通知设置</h3>
+      <label class="check"><input type="checkbox" id="n-enabled" ${c.enabled ? "checked" : ""}> 启用通知</label>
+      <label class="check"><input type="checkbox" id="n-success" ${c.notify_on_success ? "checked" : ""}> 任务成功也发送（缺省只在失败/告警时发送）</label>
+      <h4>Webhook（HTTP 回调）</h4>
+      <label class="field"><span>回调 URL</span><input id="n-wh-url" value="${esc(wh.url || "")}" placeholder="例如 https://example.com/hooks/backup（事件以 JSON POST）"></label>
+      <h4>邮件（SMTP）</h4>
+      <label class="field"><span>SMTP 服务器</span><input id="n-smtp-host" value="${esc(em.smtp_host || "")}" placeholder="例如 smtp.example.com"></label>
+      <label class="field"><span>端口</span><input id="n-smtp-port" type="number" value="${em.smtp_port || 25}" min="1" max="65535"></label>
+      <label class="field"><span>加密方式</span><select id="n-smtp-tls">
+        <option value="">按端口自动</option>
+        <option value="starttls">STARTTLS（25/587 常见）</option>
+        <option value="implicit">隐式 TLS（465 常见）</option>
+        <option value="none">不加密（仅限内网）</option>
+      </select></label>
+      <label class="field"><span>用户名</span><input id="n-smtp-user" value="${esc(em.username || "")}" autocomplete="off"></label>
+      <label class="field"><span>密码</span><input id="n-smtp-pass" type="password" value="${esc(em.password || "")}" autocomplete="new-password" placeholder="显示 ****** 表示未修改"></label>
+      <label class="field"><span>发件人</span><input id="n-mail-from" value="${esc(em.from || "")}" placeholder="例如 backup@example.com"></label>
+      <label class="field"><span>收件人（逗号分隔）</span><input id="n-mail-to" value="${esc((em.to || []).join(", "))}" placeholder="例如 ops1@example.com, ops2@example.com"></label>
+      <p>
+        <button class="primary" id="n-save">保存</button>
+        <button id="n-test">保存并发送测试通知</button>
+      </p>
+      <p class="muted">通知事件：任务失败/告警即时发送；成功通知默认关闭。
+      配置保存在仓库目录 notify.json（0600，含邮件口令）；测试发送按保存后的配置执行。</p>
+    </div>`;
+  $("#n-smtp-tls").value = em.tls_mode || "";
+  const collect = () => {
+    const body = { enabled: $("#n-enabled").checked, notify_on_success: $("#n-success").checked };
+    const url = $("#n-wh-url").value.trim();
+    if (url) body.webhook = { url };
+    const host = $("#n-smtp-host").value.trim();
+    const from = $("#n-mail-from").value.trim();
+    const to = $("#n-mail-to").value.split(",").map((s) => s.trim()).filter(Boolean);
+    if (host || from || to.length) {
+      body.email = {
+        smtp_host: host,
+        smtp_port: parseInt($("#n-smtp-port").value, 10) || 25,
+        tls_mode: $("#n-smtp-tls").value,
+        username: $("#n-smtp-user").value.trim(),
+        password: $("#n-smtp-pass").value,
+        from, to,
+      };
+    }
+    return body;
+  };
+  const save = async () => {
+    await api("/api/notify", { method: "POST", body: JSON.stringify(collect()) });
+  };
+  $("#n-save").onclick = async () => {
+    try { await save(); toast("通知设置已保存"); } catch (e) { toast(e.message, true); }
+  };
+  $("#n-test").onclick = async () => {
+    try {
+      await save();
+      const res = await api("/api/notify/test", { method: "POST", body: "{}" });
+      const bad = Object.entries(res.results || {}).filter(([, v]) => v !== "ok");
+      if (bad.length) toast("部分渠道失败：" + bad.map(([k, v]) => `${k}（${v}）`).join("；"), true);
+      else toast("测试通知已发送，请查收各渠道");
+    } catch (e) { toast("测试失败：" + e.message, true); }
   };
 }
 

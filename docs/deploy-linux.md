@@ -198,6 +198,7 @@ sysos_backup backup /var/backups/sysos-backup-self /etc/sysos-backup --tag self-
 |---|---|
 | 服务起不来 | `journalctl -u sysos-backup-server`；端口占用 `ss -ltnp` |
 | 控制台打不开 | 确认监听地址与防火墙/反代；`curl http://127.0.0.1:8080/api/health` |
+| 通知收不到 | 控制台「通知」页发送测试通知看分渠道结果；SMTP 端口/防火墙（25/465/587）；服务端日志 `journalctl -u sysos-backup-server` 有分发失败记录 |
 | 客户端连不上 | 证书 CN 与 `--host-id` 是否一致；CA 是否分发正确；时间偏差 |
 | agent 反复重连 | `journalctl -u sysos-backup-agentd`；证书是否过期；网络/防火墙 8443 |
 | 派发任务失败 | `GET /agents` 确认主机在线；任务记录里的 error 字段 |
