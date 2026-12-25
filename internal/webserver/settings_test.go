@@ -1,6 +1,7 @@
 package webserver
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +13,9 @@ import (
 	"sysos_backup/storage"
 )
 
-// TestWebLoginPasswordChange 验证控制台登录口令修改闭环：
-// 旧口令校验、新口令生效、口令文件写回。
-func TestWebLoginPasswordChange(t *testing.T) {
+// TestWebAccountUpdate 验证管理员账户修改闭环：旧口令校验、改口令、
+// 改用户名、账户文件只存哈希（无明文）。
+func TestWebAccountUpdate(t *testing.T) {
 	srv, ts, _ := newNotifyTestServer(t)
 	token := login(t, ts)
 
@@ -30,26 +31,85 @@ func TestWebLoginPasswordChange(t *testing.T) {
 	if res.StatusCode != http.StatusBadRequest {
 		t.Fatalf("过短新口令应 400，实际 %d", res.StatusCode)
 	}
-	// 正常修改 → 200；文件写回
+	// 无修改内容 → 400
+	res = post(t, ts, "/api/login/passwd", `{"old":"test-pass-2026"}`, token)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("无修改内容应 400，实际 %d", res.StatusCode)
+	}
+	// 改口令 → 200；新口令可登录、旧口令不行
 	res = post(t, ts, "/api/login/passwd", `{"old":"test-pass-2026","new":"brand-new-pass-1"}`, token)
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("修改应 200，实际 %d", res.StatusCode)
 	}
-	b, err := os.ReadFile(srv.passFile)
-	if err != nil || strings.TrimSpace(string(b)) != "brand-new-pass-1" {
-		t.Fatalf("口令文件未写回: %q %v", b, err)
-	}
-	// 新口令可登录、旧口令不行
-	res = post(t, ts, "/api/login", `{"password":"brand-new-pass-1"}`, "")
+	res = post(t, ts, "/api/login", `{"username":"admin","password":"brand-new-pass-1"}`, "")
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("新口令登录应 200，实际 %d", res.StatusCode)
 	}
-	res = post(t, ts, "/api/login", `{"password":"test-pass-2026"}`, "")
+	res = post(t, ts, "/api/login", `{"username":"admin","password":"test-pass-2026"}`, "")
 	res.Body.Close()
 	if res.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("旧口令登录应 401，实际 %d", res.StatusCode)
+	}
+	// 改用户名（口令不变）→ 200；新用户名可登录、旧用户名不行
+	token2 := loginWith(t, ts, "admin", "brand-new-pass-1")
+	res = post(t, ts, "/api/login/passwd", `{"old":"brand-new-pass-1","username":"ops-admin"}`, token2)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("改用户名应 200，实际 %d", res.StatusCode)
+	}
+	res = post(t, ts, "/api/login", `{"username":"ops-admin","password":"brand-new-pass-1"}`, "")
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("新用户名登录应 200，实际 %d", res.StatusCode)
+	}
+	res = post(t, ts, "/api/login", `{"username":"admin","password":"brand-new-pass-1"}`, "")
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("旧用户名登录应 401，实际 %d", res.StatusCode)
+	}
+	// 账户文件只存哈希：不含任何明文口令
+	b, err := os.ReadFile(srv.acctFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte("brand-new-pass-1")) || bytes.Contains(b, []byte("test-pass-2026")) {
+		t.Fatal("账户文件不应含明文口令")
+	}
+}
+
+// TestWebAccountMigration 验证旧版 web-password 明文口令自动迁移为
+// admin 账户（口令不变），且账户文件不含明文。
+func TestWebAccountMigration(t *testing.T) {
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "repo")
+	if _, err := storage.Init(repoDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "web-password"), []byte("legacy-pass-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{RepoDir: repoDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	loginWith(t, ts, "admin", "legacy-pass-123") // 迁移后旧口令即可登录
+	res := post(t, ts, "/api/login", `{"username":"admin","password":"wrong-pass"}`, "")
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("错误口令应 401，实际 %d", res.StatusCode)
+	}
+	b, err := os.ReadFile(srv.acctFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte("legacy-pass-123")) {
+		t.Fatal("账户文件不应含明文口令")
 	}
 }
 

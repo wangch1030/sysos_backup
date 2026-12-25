@@ -97,6 +97,12 @@ label.field { display: block; margin: 12px 0; }
 label.field > span { display: block; margin-bottom: 4px; color: var(--muted); font-size: 12px; }
 label.field input, label.field select { width: 100%; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0 12px; }
+/* 许可激活门与到期横幅 */
+.license-card textarea { width: 100%; margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: 8px; font-family: inherit; font-size: 12px; color: var(--ink); background: #fff; resize: vertical; }
+.license-card input[type="file"] { margin: 8px 0; font-size: 12px; color: var(--ink-2); }
+.license-banner { background: var(--err-soft); color: var(--err); border: 1px solid var(--err);
+  border-radius: var(--r); padding: 9px 14px; margin-bottom: 14px; font-size: 13px; }
 label.check { display: flex; align-items: center; gap: 8px; margin: 12px 0; font-size: 13px; cursor: pointer; }
 
 /* ---------- 卡片 ---------- */

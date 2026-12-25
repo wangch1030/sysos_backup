@@ -18,12 +18,36 @@
       <h1>sysos_backup</h1>
     </div>
     <p class="sub">备份一体机 · Web 控制台</p>
-    <input id="login-pass" type="password" placeholder="控制台口令" autocomplete="current-password">
+    <input id="login-user" type="text" placeholder="管理员账号" autocomplete="username">
+    <input id="login-pass" type="password" placeholder="口令" autocomplete="current-password">
     <button id="login-btn" class="primary">登 录</button>
     <p id="login-err" class="error hidden"></p>
     <div class="login-hint">
-      口令在首次启动时生成，位于仓库目录下的 <code>web-password</code> 文件（权限 0600）。<br>
-      启动命令：<code>sysos_backup web serve &lt;仓库目录&gt;</code>
+      管理员账户存于仓库目录 <code>admin-account.json</code>（口令为 scrypt 哈希）；
+      旧版 <code>web-password</code> 明文口令自动迁移为 admin 账户。<br>
+      登录后可在「设置」页修改账号与口令。
+    </div>
+  </div>
+</div>
+
+<div id="license-gate" class="login hidden">
+  <div class="login-card license-card">
+    <div class="logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#2f6bff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="11" width="18" height="11" rx="2"></rect>
+        <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+      </svg>
+    </div>
+    <h1 style="font-size:20px">授权许可</h1>
+    <p class="sub" id="lg-reason">未检测到有效许可，功能已锁定</p>
+    <p class="login-hint" style="margin-top:0">社区版与商业版均需许可。申请 / 续期：微信 <b>wang_chang_c</b></p>
+    <input type="file" id="lg-file" accept=".json,application/json">
+    <textarea id="lg-text" placeholder="或粘贴 license.json 内容" rows="5"></textarea>
+    <button id="lg-go" class="primary">激活许可</button>
+    <p id="lg-err" class="error hidden"></p>
+    <div class="login-hint">
+      许可验证采用 Ed25519 签名（官方签发）。激活后写入仓库目录
+      <code>license.json</code>，功能立即解锁。
     </div>
   </div>
 </div>
@@ -82,6 +106,7 @@
         <button id="btn-gc" title="回收未被任何恢复点引用的孤儿块">GC 清理</button>
       </div>
     </header>
+    <div id="license-banner" class="license-banner hidden"></div>
     <section id="content" class="content"></section>
   </main>
 </div>

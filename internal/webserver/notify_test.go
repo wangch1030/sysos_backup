@@ -65,6 +65,7 @@ func newNotifyTestServer(t *testing.T) (*Server, *httptest.Server, string) {
 	if err := os.WriteFile(passFile, []byte("test-pass-2026\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	installTestLicense(t, repoDir) // 功能接口受许可封锁：测试环境统一注入测试许可
 	srv, err := New(Config{RepoDir: repoDir, PasswordFile: passFile})
 	if err != nil {
 		t.Fatal(err)

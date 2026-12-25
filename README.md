@@ -145,10 +145,27 @@ sudo systemctl enable --now sysos-backup-agent.timer
 完整步骤（证书签发、防火墙、镜像备份权限、升级回滚、故障排查）见
 [docs/deploy-linux.md](docs/deploy-linux.md)。
 
+## 授权许可（产品使用许可）
+
+**社区版与商业版均需要许可**：未安装有效许可时，控制台的功能接口被锁定
+（备份/恢复/调度/派发/GC 等不可用；只读视图与已备份数据不受影响）。
+
+- **申请 / 续期**：微信 **wang_chang_c**
+- **激活**：控制台登录后的激活门粘贴 `license.json` 内容（或选择文件）；
+  许可写入仓库目录 `license.json` 后立即生效
+- **版本**：社区版（community）与商业版（commercial）由许可中的 `edition`
+  字段区分；商业版的增值功能按 edition 放行
+- **到期**：许可到期后功能重新锁定（数据与配置完好，续期即恢复）；
+  到期前 30 天控制台显示续期横幅
+- 许可采用 Ed25519 官方签名，验签公钥内置于代码；**签发工具与私钥与
+  本仓库分离，不随源码分发**。格式与校验机制详见
+  [docs/license.md](docs/license.md)。
+
 ## License
 
-本项目以 [Apache License 2.0](LICENSE) 发布。第三方组件的许可信息见
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+本项目源码以 [Apache License 2.0](LICENSE) 发布。第三方组件的许可信息见
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。上文"授权许可"是产品
+使用授权（运行时功能门禁），与源码许可证是两回事。
 
 ---
 

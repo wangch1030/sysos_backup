@@ -6,7 +6,7 @@
 package webserver
 
 import (
-	"crypto/subtle"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,39 +25,35 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"repo_encrypted": s.repo.Encrypted(),
 		"repo_cipher":    s.repo.CryptoScheme(),
 		"repo_root":      s.repo.Root(),
+		"admin_username": s.adminUsername(),
 	})
 }
 
-// handleChangeLoginPassword 修改控制台登录口令：校验旧口令，
-// 新口令写回口令文件（0600）并即时生效（已登录会话不受影响）。
+// handleChangeLoginPassword 修改管理员账户：校验旧口令后更新
+// 用户名（可选）与口令（可选），原子写回账户文件（scrypt 哈希，0600）。
 func (s *Server) handleChangeLoginPassword(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Old string `json:"old"`
-		New string `json:"new"`
+		Old      string `json:"old"`
+		New      string `json:"new"`
+		Username string `json:"username"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体解析失败"})
 		return
 	}
-	s.pwMu.Lock()
-	current := s.password
-	s.pwMu.Unlock()
-	if subtle.ConstantTimeCompare([]byte(req.Old), []byte(current)) != 1 {
+	if strings.TrimSpace(req.New) == "" && strings.TrimSpace(req.Username) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要新口令或新用户名"})
+		return
+	}
+	err := s.updateAccount(strings.TrimSpace(req.Username), req.Old, strings.TrimSpace(req.New))
+	if errors.Is(err, errBadCredentials) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "旧口令错误"})
 		return
 	}
-	if utf8.RuneCountInString(strings.TrimSpace(req.New)) < minUserPassphrase {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "新口令至少 8 个字符"})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	newPass := strings.TrimSpace(req.New)
-	if err := writeSecretFile(s.passFile, newPass); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-	s.pwMu.Lock()
-	s.password = newPass
-	s.pwMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

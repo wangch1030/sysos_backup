@@ -3,6 +3,7 @@ package webserver
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +27,7 @@ func newTestServer(t *testing.T) (*Server, *httptest.Server) {
 	if err := os.WriteFile(passFile, []byte("test-pass-2026\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	installTestLicense(t, repo.Root()) // 功能接口受许可封锁：测试环境统一注入测试许可
 	srv, err := New(Config{RepoDir: repo.Root(), PasswordFile: passFile})
 	if err != nil {
 		t.Fatal(err)
@@ -75,9 +77,15 @@ func get(t *testing.T, ts *httptest.Server, path, token string) (*http.Response,
 
 func login(t *testing.T, ts *httptest.Server) string {
 	t.Helper()
-	res := post(t, ts, "/api/login", `{"password":"test-pass-2026"}`, "")
+	return loginWith(t, ts, "admin", "test-pass-2026")
+}
+
+// loginWith 以指定账密登录，返回 token。
+func loginWith(t *testing.T, ts *httptest.Server, user, pass string) string {
+	t.Helper()
+	res := post(t, ts, "/api/login", fmt.Sprintf(`{"username":%q,"password":%q}`, user, pass), "")
 	if res.StatusCode != 200 {
-		t.Fatalf("登录失败: %d", res.StatusCode)
+		t.Fatalf("登录失败(%s): %d", user, res.StatusCode)
 	}
 	var out struct {
 		Token string `json:"token"`

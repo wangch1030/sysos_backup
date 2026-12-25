@@ -35,6 +35,7 @@ func newAgentTestServer(t *testing.T) (*Server, *httptest.Server, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	installTestLicense(t, repo.Root()) // 功能接口受许可封锁：测试环境统一注入测试许可
 	srv, err := New(Config{RepoDir: repo.Root(), PasswordFile: passFile, AgentServer: agentSrv, MTLSAddr: ":18443"})
 	if err != nil {
 		t.Fatal(err)

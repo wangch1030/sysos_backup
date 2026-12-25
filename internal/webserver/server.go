@@ -102,9 +102,9 @@ type Server struct {
 	cfg         Config
 	repo        *storage.Repo
 	version     string
-	password    string
-	passFile    string // 控制台登录口令文件路径（修改口令时写回）
-	pwMu        sync.RWMutex
+	account     *adminAccount // 管理员账户（用户名 + scrypt 哈希）
+	acctFile    string        // 账户文件路径（修改时写回）
+	acctMu      sync.RWMutex  // 保护 account
 	agentServer *server.Server
 	notifier    *notify.Notifier
 
@@ -125,6 +125,8 @@ type Server struct {
 
 	anomalyMu   sync.Mutex                // 保护 anomalyHist
 	anomalyHist map[string][]anomalyEntry // 备份源 → 最近统计历史（异常检测基线）
+
+	licenseCache licenseCache // 许可状态缓存（TTL 内不重复验签）
 }
 
 // Schedule 是一条定时备份策略。
@@ -175,13 +177,13 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	pass, passPath, err := loadOrCreatePassword(cfg)
+	acc, accPath, err := loadOrCreateAccount(cfg)
 	if err != nil {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, repo: repo, version: version.Version, token: newToken(), tokenTime: time.Now(), agentServer: cfg.AgentServer}
-	s.password = pass
-	s.passFile = passPath
+	s.account = acc
+	s.acctFile = accPath
 	s.notifier = notify.New(loadNotifyConfig(cfg.RepoDir))
 	s.anomalyHist = s.loadAnomalyHistory()
 	s.loadPersisted()
@@ -237,32 +239,6 @@ func loadNotifyConfig(repoDir string) notify.Config {
 // password 字段（登录校验用）。
 // 声明在 Server 结构里会破坏上面字面量初始化顺序，这里用独立字段赋值。
 
-// loadOrCreatePassword 读取或生成控制台登录口令，返回（口令, 文件路径）。
-func loadOrCreatePassword(cfg Config) (string, string, error) {
-	path := cfg.PasswordFile
-	if path == "" {
-		path = filepath.Join(cfg.RepoDir, "web-password")
-	}
-	if b, err := os.ReadFile(path); err == nil {
-		if p := strings.TrimSpace(string(b)); p != "" {
-			return p, path, nil
-		}
-	} else if !os.IsNotExist(err) {
-		return "", path, err
-	}
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", path, err
-	}
-	pass := hex.EncodeToString(b)
-	if err := os.WriteFile(path, []byte(pass+"\n"), 0o600); err != nil {
-		return "", path, err
-	}
-	log.Printf("Web 控制台初始密码已写入 %s：%s", path, pass)
-	log.Printf("登录后可在控制台「设置」页修改口令；该文件权限 0600，请勿提交到代码仓库。")
-	return pass, path, nil
-}
-
 func newToken() string {
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
@@ -280,26 +256,28 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.authed(s.handleOverview))
 	mux.HandleFunc("GET /api/snapshots", s.authed(s.handleSnapshots))
 	mux.HandleFunc("GET /api/snapshots/{id}", s.authed(s.handleSnapshotDetail))
-	mux.HandleFunc("DELETE /api/snapshots/{id}", s.authed(s.handleDeleteSnapshot))
-	mux.HandleFunc("POST /api/snapshots/{id}/lock", s.authed(s.handleLockSnapshot))
+	// 功能接口受许可封锁：无有效许可时 403 license_required（前端呈现激活门）。
+	// 只读视图、登录、通知/账户设置不受限——先看清状态，再激活。
+	mux.HandleFunc("DELETE /api/snapshots/{id}", s.authed(s.licensed(s.handleDeleteSnapshot)))
+	mux.HandleFunc("POST /api/snapshots/{id}/lock", s.authed(s.licensed(s.handleLockSnapshot)))
 	mux.HandleFunc("GET /api/images", s.authed(s.handleImages))
 	mux.HandleFunc("GET /api/images/{id}", s.authed(s.handleImageDetail))
-	mux.HandleFunc("DELETE /api/images/{id}", s.authed(s.handleDeleteImage))
-	mux.HandleFunc("POST /api/gc", s.authed(s.handleCreateGC))
+	mux.HandleFunc("DELETE /api/images/{id}", s.authed(s.licensed(s.handleDeleteImage)))
+	mux.HandleFunc("POST /api/gc", s.authed(s.licensed(s.handleCreateGC)))
 	mux.HandleFunc("GET /api/hosts", s.authed(s.handleHosts))
 	mux.HandleFunc("GET /api/tasks", s.authed(s.handleTasks))
 	mux.HandleFunc("GET /api/tasks/{id}", s.authed(s.handleTaskDetail))
-	mux.HandleFunc("POST /api/backups", s.authed(s.handleCreateBackup))
-	mux.HandleFunc("POST /api/restores", s.authed(s.handleCreateRestore))
-	mux.HandleFunc("POST /api/verifies", s.authed(s.handleCreateVerify))
-	mux.HandleFunc("POST /api/image-backups", s.authed(s.handleCreateImageBackup))
-	mux.HandleFunc("POST /api/image-restores", s.authed(s.handleCreateImageRestore))
-	mux.HandleFunc("POST /api/image-verifies", s.authed(s.handleCreateImageVerify))
+	mux.HandleFunc("POST /api/backups", s.authed(s.licensed(s.handleCreateBackup)))
+	mux.HandleFunc("POST /api/restores", s.authed(s.licensed(s.handleCreateRestore)))
+	mux.HandleFunc("POST /api/verifies", s.authed(s.licensed(s.handleCreateVerify)))
+	mux.HandleFunc("POST /api/image-backups", s.authed(s.licensed(s.handleCreateImageBackup)))
+	mux.HandleFunc("POST /api/image-restores", s.authed(s.licensed(s.handleCreateImageRestore)))
+	mux.HandleFunc("POST /api/image-verifies", s.authed(s.licensed(s.handleCreateImageVerify)))
 	mux.HandleFunc("GET /api/info", s.authed(s.handleInfo))
 	mux.HandleFunc("GET /api/schedules", s.authed(s.handleSchedules))
-	mux.HandleFunc("POST /api/schedules", s.authed(s.handleCreateSchedule))
-	mux.HandleFunc("DELETE /api/schedules/{id}", s.authed(s.handleDeleteSchedule))
-	mux.HandleFunc("POST /api/schedules/{id}/toggle", s.authed(s.handleToggleSchedule))
+	mux.HandleFunc("POST /api/schedules", s.authed(s.licensed(s.handleCreateSchedule)))
+	mux.HandleFunc("DELETE /api/schedules/{id}", s.authed(s.licensed(s.handleDeleteSchedule)))
+	mux.HandleFunc("POST /api/schedules/{id}/toggle", s.authed(s.licensed(s.handleToggleSchedule)))
 	mux.HandleFunc("POST /api/schedules/{id}/preview", s.authed(s.handleSchedulePreview))
 	mux.HandleFunc("GET /api/alerts", s.authed(s.handleAlerts))
 	mux.HandleFunc("GET /api/notify", s.authed(s.handleGetNotify))
@@ -312,10 +290,14 @@ func (s *Server) Handler() http.Handler {
 	// agent 编排（主机接入 / 任务派发 / 程序下载）
 	mux.HandleFunc("GET /api/agents", s.authed(s.handleAgents))
 	mux.HandleFunc("GET /api/agents/enrolled", s.authed(s.handleEnrolled))
-	mux.HandleFunc("POST /api/agents/enroll", s.authed(s.handleEnroll))
+	mux.HandleFunc("POST /api/agents/enroll", s.authed(s.licensed(s.handleEnroll)))
 	mux.HandleFunc("GET /api/agents/bundle", s.authed(s.handleAgentBundle))
 	mux.HandleFunc("GET /api/agent/binary", s.authed(s.handleAgentBinary))
-	mux.HandleFunc("POST /api/dispatch", s.authed(s.handleDispatch))
+	mux.HandleFunc("POST /api/dispatch", s.authed(s.licensed(s.handleDispatch)))
+
+	// 许可：状态查询与激活（不受封锁——激活本身就是解锁动作）。
+	mux.HandleFunc("GET /api/license", s.authed(s.handleGetLicense))
+	mux.HandleFunc("POST /api/license", s.authed(s.handleActivateLicense))
 
 	mux.HandleFunc("/", s.handleStatic)
 	return mux
@@ -347,17 +329,16 @@ func (s *Server) checkAuth(r *http.Request) bool {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := readJSON(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体解析失败"})
 		return
 	}
-	s.pwMu.RLock()
-	current := s.password
-	s.pwMu.RUnlock()
-	if subtle.ConstantTimeCompare([]byte(req.Password), []byte(current)) != 1 {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "口令错误"})
+	// 不区分"用户名错"与"口令错"，避免账户枚举。
+	if !s.checkLogin(strings.TrimSpace(req.Username), req.Password) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "用户名或口令错误"})
 		return
 	}
 	s.mu.Lock()
@@ -1079,7 +1060,11 @@ func (s *Server) capacityStep(usedPct, threshold uint64, freeStr string) {
 }
 
 // runDueSchedules 检查每条启用的策略是否到期，到期则发起备份任务。
+// 无有效许可时调度整体挂起（功能封锁的自动执行面）。
 func (s *Server) runDueSchedules(now time.Time) {
+	if ok, _, _ := s.licenseStatus(); !ok {
+		return
+	}
 	s.schedMu.Lock()
 	list := append([]*Schedule(nil), s.scheds...)
 	s.schedMu.Unlock()

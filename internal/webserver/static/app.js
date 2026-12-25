@@ -2,7 +2,7 @@
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
-const state = { token: localStorage.getItem("sb_token") || "", view: "overview", poll: null, agents: [], agentsEnabled: false, mtlsAddr: "" };
+const state = { token: localStorage.getItem("sb_token") || "", view: "overview", poll: null, agents: [], agentsEnabled: false, mtlsAddr: "", license: null };
 const snapCache = {}; // 快照行缓存（远程恢复点的详情弹窗用行数据，无需再拉取）
 const imgCache = {};  // 镜像行 remote 标记缓存
 
@@ -64,6 +64,8 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401) { logout(); throw new Error("会话过期，请重新登录"); }
   const body = await res.json().catch(() => ({}));
+  // 许可封锁：功能接口 403 license_required → 弹激活门。
+  if (res.status === 403 && body.license_required) showLicenseGate(body.error || "许可不可用");
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
   return body;
 }
@@ -86,13 +88,14 @@ $("#modal-close").onclick = closeModal;
 $("#modal").onclick = (e) => { if (e.target.id === "modal") closeModal(); };
 
 /* ---------- 登录 ---------- */
-function showLogin() { $("#login").classList.remove("hidden"); $("#app").classList.add("hidden"); stopPoll(); }
-function showApp() { $("#login").classList.add("hidden"); $("#app").classList.remove("hidden"); }
+function showLogin() { $("#login").classList.remove("hidden"); $("#app").classList.add("hidden"); $("#license-gate").classList.add("hidden"); stopPoll(); }
+function showApp() { $("#login").classList.add("hidden"); $("#license-gate").classList.add("hidden"); $("#app").classList.remove("hidden"); }
 async function doLogin() {
+  const user = $("#login-user").value.trim();
   const pass = $("#login-pass").value;
-  if (!pass) { toast("请输入口令", true); return; }
+  if (!user || !pass) { toast("请输入管理员账号与口令", true); return; }
   try {
-    const r = await api("/api/login", { method: "POST", body: JSON.stringify({ password: pass }) });
+    const r = await api("/api/login", { method: "POST", body: JSON.stringify({ username: user, password: pass }) });
     state.token = r.token;
     localStorage.setItem("sb_token", r.token);
     $("#login-err").classList.add("hidden");
@@ -776,32 +779,58 @@ async function renderSettings(el) {
     : `<p class="muted">当前仓库未启用静态加密。启用需在创建仓库时指定：
        <code>sysos_backup init &lt;目录&gt; -crypto -pass-file 口令文件 [-cipher 算法]</code>。
        已存在的明文仓库不支持在线加密迁移（需要新建仓库并重新备份）。</p>`;
+  const lic = state.license || {};
+  const licPanel = `
+    <div class="panel"><h3>授权许可</h3>
+      ${lic.licensed
+        ? `<div class="kv"><b>版本</b><span>${lic.edition === "commercial" ? "商业版" : "社区版"}</span>
+             <b>授权对象</b><span>${esc(lic.customer || "")}</span>
+             <b>有效期</b><span>${lic.permanent ? "永久" : fmtTime((lic.expires_at || 0) * 1e9) + `（还剩 ${lic.days_left} 天）`}</span></div>`
+        : `<p class="error">许可不可用：${esc(lic.reason || "未激活")}</p>`}
+      <p class="muted">申请 / 续期许可：微信 <b>wang_chang_c</b>。许可文件位于仓库目录 license.json（官方 Ed25519 签发，社区版与商业版均需许可）。</p>
+      <button id="s-relic">重新激活 / 更换许可…</button>
+    </div>`;
   el.innerHTML = `
     <div class="panel"><h3>仓库加密</h3>${encPanel}</div>
-    <div class="panel"><h3>控制台登录</h3>
-      <label class="field"><span>旧口令</span><input id="s-lp-old" type="password" autocomplete="current-password"></label>
-      <label class="field"><span>新口令（至少 8 字符）</span><input id="s-lp-new" type="password" autocomplete="new-password"></label>
-      <label class="field"><span>确认新口令</span><input id="s-lp-new2" type="password" autocomplete="new-password"></label>
-      <p><button class="primary" id="s-lp-go">修改登录口令</button></p>
-      <p class="muted">修改后立即生效（已登录会话不受影响）；口令文件位于仓库目录 web-password（0600）。</p>
+    ${licPanel}
+    <div class="panel"><h3>管理员账户</h3>
+      <div class="kv"><b>当前用户名</b><span>${esc(d.admin_username || "")}</span></div>
+      <label class="field"><span>新用户名（留空不改）</span><input id="s-ac-user" placeholder="${esc(d.admin_username || "")}"></label>
+      <label class="field"><span>旧口令</span><input id="s-ac-old" type="password" autocomplete="current-password"></label>
+      <label class="field"><span>新口令（至少 8 字符，留空不改）</span><input id="s-ac-new" type="password" autocomplete="new-password"></label>
+      <label class="field"><span>确认新口令</span><input id="s-ac-new2" type="password" autocomplete="new-password"></label>
+      <p><button class="primary" id="s-ac-go">保存账户修改</button></p>
+      <p class="muted">账户口令以 scrypt 哈希存储（admin-account.json，0600），不落明文；修改后立即生效。</p>
     </div>`;
-  const bindPass = (oldId, newId, new2Id, btnId, apiPath, doneMsg) => {
-    const btn = $(btnId);
-    if (!btn) return;
-    btn.onclick = async () => {
-      const o = $(oldId).value, n = $(newId).value, n2 = $(new2Id).value;
-      if (!o) { toast("请输入旧口令", true); return; }
-      if ([...n].length < 8) { toast("新口令至少 8 个字符", true); return; }
-      if (n !== n2) { toast("两次输入的新口令不一致", true); return; }
-      try {
-        await api(apiPath, { method: "POST", body: JSON.stringify({ old: o, new: n }) });
-        toast(doneMsg);
-        render();
-      } catch (e) { toast(e.message, true); }
-    };
+  // 仓库口令修改
+  const rpGo = $("#s-rp-go");
+  if (rpGo) rpGo.onclick = async () => {
+    const o = $("#s-rp-old").value, n = $("#s-rp-new").value, n2 = $("#s-rp-new2").value;
+    if (!o) { toast("请输入旧口令", true); return; }
+    if ([...n].length < 8) { toast("新口令至少 8 个字符", true); return; }
+    if (n !== n2) { toast("两次输入的新口令不一致", true); return; }
+    try {
+      await api("/api/repo/passwd", { method: "POST", body: JSON.stringify({ old: o, new: n }) });
+      toast("仓库口令已修改，请离线保存新口令");
+      render();
+    } catch (e) { toast(e.message, true); }
   };
-  bindPass("#s-rp-old", "#s-rp-new", "#s-rp-new2", "#s-rp-go", "/api/repo/passwd", "仓库口令已修改，请离线保存新口令");
-  bindPass("#s-lp-old", "#s-lp-new", "#s-lp-new2", "#s-lp-go", "/api/login/passwd", "登录口令已修改");
+  // 管理员账户修改（用户名与口令至少改一项）
+  $("#s-ac-go").onclick = async () => {
+    const o = $("#s-ac-old").value, u = $("#s-ac-user").value.trim(), n = $("#s-ac-new").value;
+    if (!o) { toast("请输入旧口令", true); return; }
+    if (!u && !n) { toast("请填写新用户名或新口令", true); return; }
+    if (n && [...n].length < 8) { toast("新口令至少 8 个字符", true); return; }
+    if (n && n !== $("#s-ac-new2").value) { toast("两次输入的新口令不一致", true); return; }
+    try {
+      await api("/api/login/passwd", { method: "POST", body: JSON.stringify({ old: o, new: n, username: u }) });
+      toast("管理员账户已更新");
+      render();
+    } catch (e) { toast(e.message, true); }
+  };
+  $("#s-relic").onclick = () => {
+    showLicenseGate(lic.licensed ? "重新激活 / 更换许可：粘贴新的 license.json 内容" : (lic.reason || "未检测到有效许可"));
+  };
 }
 
 /* ---------- 新建动作 ---------- */
@@ -894,9 +923,53 @@ async function boot() {
     state.agentsEnabled = !!info.agents_enabled;
     state.mtlsAddr = info.agent_mtls_addr || "";
     try { state.agents = (await api("/api/agents")).agents || []; } catch (e) { /* 未启用 */ }
+    state.license = await api("/api/license");
+    if (!state.license.licensed) {
+      showLicenseGate(state.license.reason || "未检测到有效许可，功能已锁定");
+      return;
+    }
     showApp();
+    updateLicenseBanner();
     setView("overview");
     startPoll();
   } catch (e) { showLogin(); }
+}
+
+/* ---------- 许可激活门 / 到期横幅 ---------- */
+function showLicenseGate(reason) {
+  $("#license-gate").classList.remove("hidden");
+  $("#login").classList.add("hidden");
+  $("#app").classList.add("hidden");
+  stopPoll();
+  $("#lg-reason").textContent = reason || "未检测到有效许可，功能已锁定";
+  $("#lg-err").classList.add("hidden");
+}
+$("#lg-file").onchange = async (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) $("#lg-text").value = await f.text();
+};
+$("#lg-go").onclick = async () => {
+  const content = $("#lg-text").value.trim();
+  if (!content) { toast("请选择许可文件或粘贴 license.json 内容", true); return; }
+  try {
+    const r = await api("/api/license", { method: "POST", body: JSON.stringify({ content }) });
+    toast(r.days_left === -1 ? "许可已激活（永久）" : "许可已激活");
+    await boot();
+  } catch (e) {
+    $("#lg-err").textContent = e.message;
+    $("#lg-err").classList.remove("hidden");
+  }
+};
+function updateLicenseBanner() {
+  const el = $("#license-banner");
+  const lic = state.license;
+  if (!el) return;
+  if (!lic || !lic.licensed || lic.days_left === -1) { el.classList.add("hidden"); return; }
+  if (lic.days_left <= 30) {
+    el.textContent = `许可即将到期：还剩 ${lic.days_left} 天（${lic.customer} · ${lic.edition === "commercial" ? "商业版" : "社区版"}），续期请联系微信 wang_chang_c`;
+    el.classList.remove("hidden");
+  } else {
+    el.classList.add("hidden");
+  }
 }
 if (state.token) boot(); else showLogin();
