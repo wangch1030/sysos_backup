@@ -112,6 +112,10 @@ sysos_backup web serve /var/lib/sysos-backup --addr 127.0.0.1:8080 \
     --mtls-addr :8443 --server-dir /var/lib/sysos-backup-server
 # 之后在控制台「主机」页签发凭据、下载 agent 接入包与程序，无需命令行 add-host。
 
+# 带宽受限（生产网/广域网）时，agent 可加全局限速，任务级限速可覆盖：
+#   sysos_backup agent run ... --rate-limit 512KB
+# 派发接口/管理 API 的任务字段 rate_limit_kb（KB/s）优先于 agent 默认值。
+
 # 或者：控制台与 mTLS 服务分开跑（服务目录仍须独立）
 sysos_backup server run /var/lib/sysos-backup-server --addr :8443 --admin-addr 127.0.0.1:8081
 

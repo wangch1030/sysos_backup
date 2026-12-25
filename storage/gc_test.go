@@ -120,6 +120,52 @@ func TestGCRefusesOnUnreadableDoc(t *testing.T) {
 	}
 }
 
+// TestSnapshotLockProtection 验证删除保护：锁定期内拒绝删除，
+// 解锁或过期后恢复；GC 不动锁定快照引用的块。
+func TestSnapshotLockProtection(t *testing.T) {
+	repo, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1 := putTestChunk(t, repo, bytes.Repeat([]byte("A"), 500))
+
+	snap := testSnapshot("20261225-000000-lk01", d1)
+	if err := repo.SaveSnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	// 锁定至未来：删除被拒，快照仍可读、块不被 GC 回收
+	if err := repo.LockSnapshot(snap.ID, time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteSnapshot(snap.ID); err == nil {
+		t.Fatal("锁定期内删除应被拒绝")
+	}
+	if _, err := repo.GC(GCOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.LoadSnapshot(snap.ID); err != nil {
+		t.Fatalf("锁定快照应仍可读: %v", err)
+	}
+	// 解锁：删除成功
+	if err := repo.UnlockSnapshot(snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteSnapshot(snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 锁已过期：删除不受阻
+	snap2 := testSnapshot("20261225-000000-lk02", d1)
+	if err := repo.SaveSnapshot(snap2); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.LockSnapshot(snap2.ID, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteSnapshot(snap2.ID); err != nil {
+		t.Fatalf("锁过期后应可删除: %v", err)
+	}
+}
+
 func TestDeleteMissing(t *testing.T) {
 	repo, err := Init(t.TempDir())
 	if err != nil {

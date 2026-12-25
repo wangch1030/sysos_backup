@@ -20,9 +20,11 @@ import (
 const PingInterval = 30 * time.Second
 
 // Run 在已拨号并完成 agent hello 的连接上运行主循环（阻塞）。
-// hostID 须与客户端证书 CN 一致；key 为团队仓库密钥（32 字节）。
+// hostID 须与客户端证书 CN 一致；key 为团队仓库密钥（32 字节）；
+// defaultRate 是传输限速默认值（字节/秒，0 = 不限速）；
+// 任务级 RateLimitKB 非零时覆盖默认值。
 // 返回即连接结束（断线/服务端关闭），由调用方决定是否重连。
-func Run(c *agentclient.Client, hostID string, key []byte) error {
+func Run(c *agentclient.Client, hostID string, key []byte, defaultRate int64) error {
 	stop := make(chan struct{})
 	defer close(stop)
 	go pingLoop(c, stop)
@@ -35,7 +37,7 @@ func Run(c *agentclient.Client, hostID string, key []byte) error {
 		if ctrl.Op != "task" || ctrl.Task == nil {
 			continue
 		}
-		if err := execute(c, hostID, key, ctrl.Task); err != nil {
+		if err := execute(c, hostID, key, defaultRate, ctrl.Task); err != nil {
 			_ = c.Send(&wire.Control{Op: "task-result", Task: &wire.TaskMsg{ID: ctrl.Task.ID, Error: err.Error()}})
 		}
 	}
@@ -57,7 +59,7 @@ func pingLoop(c *agentclient.Client, stop chan struct{}) {
 }
 
 // execute 执行一条任务并回传结果。
-func execute(c *agentclient.Client, hostID string, key []byte, task *wire.TaskMsg) error {
+func execute(c *agentclient.Client, hostID string, key []byte, defaultRate int64, task *wire.TaskMsg) error {
 	progress := func(frac float64, detail string) {
 		_ = c.Send(&wire.Control{Op: "task-progress", Task: &wire.TaskMsg{ID: task.ID, Frac: frac, Detail: detail}})
 	}
@@ -68,10 +70,23 @@ func execute(c *agentclient.Client, hostID string, key []byte, task *wire.TaskMs
 		}
 		return c.Send(&wire.Control{Op: "task-result", Task: &wire.TaskMsg{ID: task.ID, Result: b}})
 	}
+	// 限速：任务级 RateLimitKB 优先，否则用 agent 默认值。
+	rate := defaultRate
+	if task.RateLimitKB > 0 {
+		rate = int64(task.RateLimitKB) * 1024
+	}
+	newRepo := func(source string) (*agentclient.RemoteRepository, error) {
+		repo, err := agentclient.NewRemoteRepository(c, key, hostID, source)
+		if err != nil {
+			return nil, err
+		}
+		repo.SetRateLimit(rate)
+		return repo, nil
+	}
 
 	switch task.Kind {
 	case "backup":
-		repo, err := agentclient.NewRemoteRepository(c, key, hostID, task.Source)
+		repo, err := newRepo(task.Source)
 		if err != nil {
 			return err
 		}
@@ -85,7 +100,7 @@ func execute(c *agentclient.Client, hostID string, key []byte, task *wire.TaskMs
 		return result(map[string]any{"snapshot_id": snap.ID, "files": len(snap.Files)})
 
 	case "restore":
-		repo, err := agentclient.NewRemoteRepository(c, key, hostID, "")
+		repo, err := newRepo("")
 		if err != nil {
 			return err
 		}
@@ -102,7 +117,7 @@ func execute(c *agentclient.Client, hostID string, key []byte, task *wire.TaskMs
 		return result(map[string]any{"files": files, "bytes": bytes})
 
 	case "image-backup":
-		repo, err := agentclient.NewRemoteRepository(c, key, hostID, task.Device)
+		repo, err := newRepo(task.Device)
 		if err != nil {
 			return err
 		}
@@ -116,7 +131,7 @@ func execute(c *agentclient.Client, hostID string, key []byte, task *wire.TaskMs
 		return result(map[string]any{"image_id": meta.ID})
 
 	case "image-restore":
-		repo, err := agentclient.NewRemoteRepository(c, key, hostID, "")
+		repo, err := newRepo("")
 		if err != nil {
 			return err
 		}

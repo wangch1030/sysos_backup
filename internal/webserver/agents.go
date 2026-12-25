@@ -369,16 +369,17 @@ func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Kind       string `json:"kind"`
-		Host       string `json:"host"`
-		Source     string `json:"source"`
-		Device     string `json:"device"`
-		Tag        string `json:"tag"`
-		Mode       string `json:"mode"`
-		Dest       string `json:"dest"`
-		SnapshotID string `json:"snapshot_id"`
-		ImageID    string `json:"image_id"`
-		ZeroFill   bool   `json:"zero_fill"`
+		Kind        string `json:"kind"`
+		Host        string `json:"host"`
+		Source      string `json:"source"`
+		Device      string `json:"device"`
+		Tag         string `json:"tag"`
+		Mode        string `json:"mode"`
+		Dest        string `json:"dest"`
+		SnapshotID  string `json:"snapshot_id"`
+		ImageID     string `json:"image_id"`
+		ZeroFill    bool   `json:"zero_fill"`
+		RateLimitKB int    `json:"rate_limit_kb"` // 传输限速（KB/s，0=用 agent 默认）
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体解析失败"})
@@ -391,7 +392,7 @@ func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 	params := wire.TaskMsg{
 		Kind: req.Kind, Source: req.Source, Device: req.Device, Tag: req.Tag,
 		Mode: req.Mode, Dest: req.Dest, SnapshotID: req.SnapshotID,
-		ImageID: req.ImageID, ZeroFill: req.ZeroFill,
+		ImageID: req.ImageID, ZeroFill: req.ZeroFill, RateLimitKB: req.RateLimitKB,
 	}
 	target := req.Host
 	switch req.Kind {

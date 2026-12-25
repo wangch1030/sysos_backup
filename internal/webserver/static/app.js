@@ -252,14 +252,17 @@ async function showSnapshot(id) {
     const files = (d.files || []).map((f) =>
       `<tr><td class="wrap">${esc(f.path)}</td><td class="num">${fmtNum(f.size)}</td><td>${fmtTime(f.mtime)}</td><td class="num">${(f.chunks || []).length}</td></tr>`).join("");
     const errs = (s.errors || []).map((e) => `<li>${esc(e.path)}：${esc(e.err)}</li>`).join("");
+    const locked = s.locked_until && s.locked_until > Date.now() * 1e6;
     openModal("快照 " + s.id, `
       <div class="kv"><b>主机 / 备份源</b><span>${esc(s.host)} · ${esc(s.source)}</span><b>标签</b><span>${esc(s.tag || "")}</span>
       <b>时间</b><span>${fmtTime(s.time)}</span>
+      <b>锁定</b><span>${locked ? `<span class="badge done">已锁定至 ${fmtTime(s.locked_until)}</span>（删除与保留裁剪会被拒绝）` : "未锁定"}</span>
       <b>统计</b><span>文件 ${fmtNum(s.stats.files_scanned)}（变化 ${fmtNum(s.stats.files_changed)} / 复用 ${fmtNum(s.stats.files_unchanged)}），零块 ${fmtBytes(s.stats.zero_bytes)}，去重节省 ${fmtBytes(s.stats.bytes_dedup_saved)}</span></div>
       ${errs ? `<h4>读取失败（${s.errors.length}）</h4><ul class="error">${errs}</ul>` : ""}
       <h4>文件清单${d.files_truncated ? "（前 500 条）" : ""}</h4>
       ${wrap(`<table><thead><tr><th>路径</th><th class="num">大小</th><th>修改时间</th><th class="num">块数</th></tr></thead><tbody>${files}</tbody></table>`)}`,
-      `<button id="m-del-snap" class="danger">删除恢复点</button><button class="primary" id="m-restore">恢复此快照…</button>`);
+      `<button id="m-lock">锁定…</button><button id="m-del-snap" class="danger">删除恢复点</button><button class="primary" id="m-restore">恢复此快照…</button>`);
+    $("#m-lock").onclick = () => lockDialog(s.id, s.locked_until);
     $("#m-restore").onclick = () => restoreDialog(s.id);
     $("#m-del-snap").onclick = async () => {
       if (!confirm(`确认删除快照 ${s.id}？其块将成为孤儿块，运行 GC 前数据仍在盘上。`)) return;
@@ -271,6 +274,33 @@ async function showSnapshot(id) {
     };
   } catch (e) { toast(e.message, true); }
 }
+// lockDialog 快照锁定/解锁（删除保护，防勒索/防误删阶段一）。
+function lockDialog(id, lockedUntil) {
+  const now = Date.now() * 1e6;
+  const locked = lockedUntil && lockedUntil > now;
+  openModal("快照锁定（删除保护）", `
+    ${locked ? `<p class="muted">当前已锁定：锁定期内删除与保留裁剪都会被拒绝。</p>` : ""}
+    <label class="field"><span>锁定至（日期 或 日期+时间）</span><input id="m-until" placeholder="例如 2027-01-01 或 2027-01-01 12:00"></label>
+    <p class="muted">锁定期内任何入口（删除按钮 / 保留策略 / CLI）都无法删除该恢复点；
+    过期后自动恢复可删除，无需手动解锁。</p>`,
+    `${locked ? `<button id="m-unlock">解锁</button>` : ""}<button class="primary" id="m-lock-go">${locked ? "更新锁定" : "锁定"}</button>`);
+  $("#m-lock-go").onclick = async () => {
+    const until = $("#m-until").value.trim();
+    if (!until) { toast("请填写锁定到期时间", true); return; }
+    try {
+      await api(`/api/snapshots/${encodeURIComponent(id)}/lock`, { method: "POST", body: JSON.stringify({ until }) });
+      closeModal(); toast("快照已锁定"); render();
+    } catch (e) { toast(e.message, true); }
+  };
+  const un = $("#m-unlock");
+  if (un) un.onclick = async () => {
+    try {
+      await api(`/api/snapshots/${encodeURIComponent(id)}/lock`, { method: "POST", body: JSON.stringify({ unlock: true }) });
+      closeModal(); toast("快照已解锁"); render();
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
 function restoreDialog(snapID) {
   openModal("恢复快照", `
     <label class="field"><span>快照</span><input value="${esc(snapID)}" disabled></label>
@@ -471,6 +501,7 @@ async function showSchedulePreview(id) {
     openModal("保留策略模拟", `
       <div class="kv"><b>备份源</b><span class="wrap">${esc(r.source)}</span><b>规则</b><span>${esc(r.summary)}</span>
       <b>结果</b><span>共 ${r.total} 个恢复点，保留 ${r.kept} 个，<span class="error">将删除 ${(r.would_delete || []).length} 个</span></span></div>
+      ${r.protected ? `<div class="kv"><b>锁定保护</b><span>${r.protected} 个（锁定期内不参与裁剪）</span></div>` : ""}
       ${rows ? `<h4>将删除（实际执行发生在下次策略运行时）</h4>${wrap(`<table><thead><tr><th>快照ID</th><th>时间</th><th>模式</th><th>标签</th><th class="num">文件数</th><th class="num">原始大小</th></tr></thead><tbody>${rows}</tbody></table>`)}`
         : `<p class="muted">当前没有会被删除的恢复点。</p>`}`);
   } catch (e) { toast(e.message, true); }

@@ -485,9 +485,10 @@ func (r *Repo) ListSnapshots() ([]SnapshotInfo, error) {
 func (s *Snapshot) Info() SnapshotInfo {
 	info := SnapshotInfo{
 		ID: s.ID, Time: s.Time, Host: s.Host, Source: s.Source, Tag: s.Tag,
-		Mode:       s.Mode,
-		Files:      len(s.Files),
-		FileErrors: len(s.Errors),
+		Mode:        s.Mode,
+		LockedUntil: s.LockedUntil,
+		Files:       len(s.Files),
+		FileErrors:  len(s.Errors),
 	}
 	for i := range s.Files {
 		info.RawSize += s.Files[i].Size

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"sysos_backup/internal/ratelimit"
 	"sysos_backup/internal/wire"
 	"sysos_backup/storage"
 )
@@ -258,11 +259,13 @@ func (c *Client) Get(snapshotID string) ([]byte, error) {
 
 // RemoteRepository 把远程服务端包装为 backup.Repository。
 // 加密在 agent 本地完成（E2E）：块与快照文档上传前均已压缩加密。
+// limiter 非空时对上传/下载字节限速（见 internal/ratelimit）。
 type RemoteRepository struct {
-	c      *Client
-	cipher *storage.AgentCipher
-	host   string
-	source string
+	c       *Client
+	cipher  *storage.AgentCipher
+	host    string
+	source  string
+	limiter *ratelimit.Limiter
 }
 
 // NewRemoteRepository 构造远程仓库代理。key 为仓库密钥（32 字节，
@@ -273,6 +276,12 @@ func NewRemoteRepository(c *Client, key []byte, host, source string) (*RemoteRep
 		return nil, err
 	}
 	return &RemoteRepository{c: c, cipher: cipher, host: host, source: source}, nil
+}
+
+// SetRateLimit 设置数据传输限速（字节/秒；0 = 不限速）。
+// 作用于本仓库代理的块上传与块下载。
+func (r *RemoteRepository) SetRateLimit(bytesPerSec int64) {
+	r.limiter = ratelimit.New(bytesPerSec)
 }
 
 // 接口满足性。
@@ -317,6 +326,7 @@ func (r *RemoteRepository) PutChunk(raw []byte) (string, int64, bool, error) {
 	if err != nil {
 		return "", 0, false, err
 	}
+	r.limiter.Wait(int64(len(blob))) // 上传限速（nil = 不限）
 	isNew, written, err := r.c.PutChunk(id, blob)
 	return id, written, isNew, err
 }
@@ -331,12 +341,17 @@ func (r *RemoteRepository) GetChunk(id string) ([]byte, error) {
 		}
 		return make([]byte, n), nil
 	}
+	r.limiter.Wait(chunkFetchHint) // 下载限速：按块均值预估，取回后不再补偿
 	blob, err := r.c.FetchChunk(id)
 	if err != nil {
 		return nil, err
 	}
 	return r.cipher.OpenChunk(id, blob)
 }
+
+// chunkFetchHint 是下载限速的预估块大小：镜像块为固定块长，
+// 文件块接近 CDC 均值；限速只需量级正确。
+const chunkFetchHint = 1 << 20
 
 // Sync 为空操作：服务端在 commit 时统一 Sync。
 func (r *RemoteRepository) Sync() error { return nil }

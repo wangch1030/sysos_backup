@@ -66,20 +66,21 @@ type Control struct {
 
 // TaskMsg 是服务端派发到 agent 的任务消息，以及 agent 回传的进度/结果。
 type TaskMsg struct {
-	ID         string          `json:"id"`
-	Kind       string          `json:"kind"`             // backup / restore / image-backup / image-restore
-	Source     string          `json:"source,omitempty"` // 文件备份源
-	Device     string          `json:"device,omitempty"` // 镜像备份设备 / 镜像恢复目标
-	Tag        string          `json:"tag,omitempty"`
-	Mode       string          `json:"mode,omitempty"` // backup：full / incremental / differential
-	Dest       string          `json:"dest,omitempty"` // 恢复目标
-	SnapshotID string          `json:"snapshot_id,omitempty"`
-	ImageID    string          `json:"image_id,omitempty"`
-	ZeroFill   bool            `json:"zero_fill,omitempty"`
-	Frac       float64         `json:"frac,omitempty"`
-	Detail     string          `json:"detail,omitempty"`
-	Result     json.RawMessage `json:"result,omitempty"`
-	Error      string          `json:"error,omitempty"`
+	ID          string          `json:"id"`
+	Kind        string          `json:"kind"`             // backup / restore / image-backup / image-restore
+	Source      string          `json:"source,omitempty"` // 文件备份源
+	Device      string          `json:"device,omitempty"` // 镜像备份设备 / 镜像恢复目标
+	Tag         string          `json:"tag,omitempty"`
+	Mode        string          `json:"mode,omitempty"` // backup：full / incremental / differential
+	Dest        string          `json:"dest,omitempty"` // 恢复目标
+	SnapshotID  string          `json:"snapshot_id,omitempty"`
+	ImageID     string          `json:"image_id,omitempty"`
+	ZeroFill    bool            `json:"zero_fill,omitempty"`
+	RateLimitKB int             `json:"rate_limit_kb,omitempty"` // 传输限速（KB/s；0=用 agent 默认/不限）
+	Frac        float64         `json:"frac,omitempty"`
+	Detail      string          `json:"detail,omitempty"`
+	Result      json.RawMessage `json:"result,omitempty"`
+	Error       string          `json:"error,omitempty"`
 }
 
 // IndexEntry 是服务端索引条目（明文元数据：只有标识与统计，无路径/内容）。

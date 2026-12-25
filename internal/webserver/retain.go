@@ -80,7 +80,12 @@ func prunePlan(snaps []storage.SnapshotInfo, p retentionPolicy) []string {
 	seen := map[string]bool{} // "粒度/桶键" → 已占名额
 	rank := map[string]int{}  // 粒度 → 已见桶数
 	keep := make([]bool, len(snaps))
+	now := time.Now().UnixNano()
 	for i, s := range snaps {
+		if s.LockedUntil > now {
+			keep[i] = true // 锁定中的恢复点不参与任何裁剪（删除保护）
+			continue
+		}
 		if p.KeepLast > 0 && i < p.KeepLast {
 			keep[i] = true
 			continue
@@ -226,7 +231,11 @@ func (s *Server) handleSchedulePreview(w http.ResponseWriter, r *http.Request) {
 		delSet[id] = true
 	}
 	rows := make([]map[string]any, 0, len(delSet))
+	protected := 0
 	for _, si := range match {
+		if si.LockedUntil > time.Now().UnixNano() {
+			protected++ // 锁定中的恢复点被规则保护，不参与删除
+		}
 		if delSet[si.ID] {
 			rows = append(rows, map[string]any{
 				"id": si.ID, "time": si.Time, "tag": si.Tag, "mode": si.Mode,
@@ -236,6 +245,7 @@ func (s *Server) handleSchedulePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"source": sc.Source, "summary": retentionSummary(p),
-		"total": len(match), "kept": len(match) - len(rows), "would_delete": rows,
+		"total": len(match), "kept": len(match) - len(rows),
+		"protected": protected, "would_delete": rows,
 	})
 }

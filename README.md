@@ -29,6 +29,10 @@ sysos_backup 是一个用 Go 编写的内容寻址（content-addressed）备份�
 - **告警通知**：任务失败即时外发（webhook JSON 回调 / 邮件 SMTP，
   支持 STARTTLS 与隐式 TLS），可选任务成功通知；控制台「通知」页
   配置并可发送测试通知。
+- **带宽限速**：agent 级 `--rate-limit`（如 512KB）与任务级 `rate_limit_kb`
+  覆盖，令牌桶实现，备份不打爆生产链路。
+- **删除保护（防勒索阶段一）**：快照可锁定至指定时刻，锁定期内删除、
+  保留裁剪、模拟预览全部绕开该恢复点；过期自动失效。
 - **纯 Go、无 cgo**：单一二进制，Windows / Linux / macOS / BSD 交叉编译友好。
 
 ## 快速开始
@@ -104,8 +108,10 @@ go test ./...
 - [x] 恢复点删除 + 孤儿块回收（GC）+ 调度保留策略（retain N 份）
 - [x] 告警通知外发（webhook / 邮件 SMTP，控制台配置 + 测试发送）
 - [x] 容量水位告警（阈值外发通知）+ GFS 分级保留（日/周/月/年 + 模拟预览）
+- [x] 传输限速（令牌桶：agent 级 --rate-limit + 任务级 rate_limit_kb）
+- [x] 删除保护 / 保留锁阶段一（快照锁定，删除与裁剪拒绝）
 - [ ] pack 打包（小块合并为大文件，降低 inode/目录项开销）
-- [ ] 不可变存储 / 保留锁（防勒索）
+- [ ] 不可变存储（append-only）与保留锁阶段二（异常检测告警）
 
 欢迎通过 issue 讨论与贡献，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

@@ -236,6 +236,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/snapshots", s.authed(s.handleSnapshots))
 	mux.HandleFunc("GET /api/snapshots/{id}", s.authed(s.handleSnapshotDetail))
 	mux.HandleFunc("DELETE /api/snapshots/{id}", s.authed(s.handleDeleteSnapshot))
+	mux.HandleFunc("POST /api/snapshots/{id}/lock", s.authed(s.handleLockSnapshot))
 	mux.HandleFunc("GET /api/images", s.authed(s.handleImages))
 	mux.HandleFunc("GET /api/images/{id}", s.authed(s.handleImageDetail))
 	mux.HandleFunc("DELETE /api/images/{id}", s.authed(s.handleDeleteImage))
@@ -772,6 +773,59 @@ func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "note": "块已成孤儿，运行 GC 后才释放空间"})
+}
+
+// handleLockSnapshot 锁定/解锁快照（删除保护，防勒索阶段一）。
+// POST /api/snapshots/{id}/lock
+// body：{"until":"2027-01-01"} / {"until":"2027-01-01 12:00"} / {"unlock":true}
+func (s *Server) handleLockSnapshot(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Until  string `json:"until"`
+		Unlock bool   `json:"unlock"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体解析失败"})
+		return
+	}
+	if req.Unlock {
+		if err := s.repo.UnlockSnapshot(id); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	until, err := parseLockUntil(req.Until)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := s.repo.LockSnapshot(id, until); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "locked_until": until.UnixNano()})
+}
+
+// parseLockUntil 解析锁定到期时间："2006-01-02 15:04" 或 "2006-01-02"
+// （日期视为当天 23:59:59）；必须是未来时刻。
+func parseLockUntil(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02"} {
+		t, err := time.ParseInLocation(layout, s, time.Local)
+		if err != nil {
+			continue
+		}
+		if layout == "2006-01-02" {
+			t = t.Add(24*time.Hour - time.Second) // 当天末尾
+		}
+		if !t.After(time.Now()) {
+			return time.Time{}, errors.New("锁定到期时间必须晚于当前时间")
+		}
+		return t, nil
+	}
+	return time.Time{}, errors.New("时间格式应为 2006-01-02 或 2006-01-02 15:04")
 }
 
 // handleCreateGC 创建孤儿块回收任务（mark-and-sweep）。

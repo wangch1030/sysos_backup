@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -67,6 +68,8 @@ func main() {
 		err = cmdImageVerify(os.Args[2:])
 	case "delete":
 		err = cmdDelete(os.Args[2:])
+	case "lock":
+		err = cmdLock(os.Args[2:])
 	case "image-delete":
 		err = cmdImageDelete(os.Args[2:])
 	case "gc":
@@ -125,7 +128,7 @@ server/agent（多机集中备份）:
   sysos_backup server run <服务目录> [--addr :8443] [--allow h1,h2]  启动备份服务端（首启自动生成 CA/证书）
                         [--admin-addr 127.0.0.1:8081]                启用管理 API（agent 列表/任务派发）
   sysos_backup server add-host <服务目录> <主机ID> [--out 目录]      为主机签发 agent 证书（在服务端机器上执行）
-  sysos_backup agent run <地址> [凭据参数] [--retry 5s]              常驻 agent：接收服务端派发的任务（断线自动重连）
+  sysos_backup agent run <地址> [凭据参数] [--retry 5s] [--rate-limit 512KB]  常驻 agent：接收派发任务（断线自动重连，可限速）
   sysos_backup remote-backup <地址> <备份源> [凭据参数]              远程备份（块在本地压缩加密后上传）
                           [-mode full|incremental|differential]      备份模式（缺省增量）
   sysos_backup remote-restore <地址> <快照ID> <目标目录> [凭据参数]  远程恢复
@@ -141,6 +144,7 @@ Web 控制台:
 恢复点管理:
   sysos_backup delete <仓库目录> <快照ID>                           删除快照（块成孤儿，gc 后回收）
   sysos_backup image-delete <仓库目录> <镜像ID>                     删除镜像恢复点
+  sysos_backup lock <仓库目录> <快照ID> --until 时间 | --unlock     锁定/解锁（删除保护，防勒索）
   sysos_backup gc <仓库目录> [-dry-run]                             回收孤儿块（勿与备份并发）
 
 通用:
@@ -594,6 +598,63 @@ func cmdDelete(args []string) error {
 	return nil
 }
 
+// cmdLock 锁定/解锁快照（删除保护）：锁定期内拒绝删除与保留裁剪。
+func cmdLock(args []string) error {
+	fs := flag.NewFlagSet("lock", flag.ExitOnError)
+	until := fs.String("until", "", "锁定至（2006-01-02 或 2006-01-02 15:04）")
+	unlock := fs.Bool("unlock", false, "解除锁定")
+	cred := addCredFlags(fs)
+	if err := parseCmdLine(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("用法: sysos_backup lock <仓库目录> <快照ID> [--until 时间 | --unlock]")
+	}
+	repo, err := cred.open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *unlock {
+		if err := repo.UnlockSnapshot(fs.Arg(1)); err != nil {
+			return err
+		}
+		fmt.Printf("快照 %s 已解锁。\n", fs.Arg(1))
+		return nil
+	}
+	t, err := parseLockTime(*until)
+	if err != nil {
+		return err
+	}
+	if err := repo.LockSnapshot(fs.Arg(1), t); err != nil {
+		return err
+	}
+	fmt.Printf("快照 %s 已锁定至 %s；锁定期内删除与保留裁剪都会被拒绝。\n",
+		fs.Arg(1), t.Format("2006-01-02 15:04:05"))
+	return nil
+}
+
+// parseLockTime 解析锁定到期时间：日期视为当天 23:59:59；必须是未来时刻。
+func parseLockTime(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, fmt.Errorf("需要 --until 时间（2006-01-02 或 2006-01-02 15:04），或用 --unlock 解锁")
+	}
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02"} {
+		t, err := time.ParseInLocation(layout, s, time.Local)
+		if err != nil {
+			continue
+		}
+		if layout == "2006-01-02" {
+			t = t.Add(24*time.Hour - time.Second)
+		}
+		if !t.After(time.Now()) {
+			return time.Time{}, fmt.Errorf("锁定到期时间必须晚于当前时间")
+		}
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("时间格式非法: %q（示例: 2027-01-01 或 \"2027-01-01 12:00\"）", s)
+}
+
 // cmdImageDelete 删除一个镜像恢复点（语义同 delete）。
 func cmdImageDelete(args []string) error {
 	fs := flag.NewFlagSet("image-delete", flag.ExitOnError)
@@ -803,7 +864,7 @@ func (r *remoteFlags) dialAgent() (*agentclient.Client, string, []byte, error) {
 // 断线自动重连（systemd 重启策略之外的第一道保险）。
 func cmdAgent(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("用法: sysos_backup agent run <地址> [凭据参数] [--retry 5s]")
+		return fmt.Errorf("用法: sysos_backup agent run <地址> [凭据参数] [--retry 5s] [--rate-limit 512KB]")
 	}
 	switch args[0] {
 	case "run":
@@ -812,6 +873,7 @@ func cmdAgent(args []string) error {
 		addRemoteFlags(fs, r)
 		addr := fs.String("addr", "", "服务端地址 host:port（缺省取第一个位置参数）")
 		retry := fs.Duration("retry", 5*time.Second, "断线重连间隔")
+		rateLimit := fs.String("rate-limit", "", "传输限速（如 512KB、10MB；缺省不限速；任务级限速可覆盖）")
 		if err := parseCmdLine(fs, args[1:]); err != nil {
 			return err
 		}
@@ -821,14 +883,18 @@ func cmdAgent(args []string) error {
 			positional = positional[1:]
 		}
 		if *addr == "" {
-			return fmt.Errorf("用法: sysos_backup agent run <地址> [--host-id H --ca F --cert F --agent-key F --repo-key F]")
+			return fmt.Errorf("用法: sysos_backup agent run <地址> [--host-id H --ca F --cert F --agent-key F --repo-key F] [--rate-limit 512KB]")
 		}
 		r.addr = *addr
 		hostID, certPEM, keyPEM, caPEM, key, err := loadAgentCreds(r)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("agent 启动: 主机=%s 服务端=%s\n", hostID, *addr)
+		rate, err := parseRateLimit(*rateLimit)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("agent 启动: 主机=%s 服务端=%s 限速=%s\n", hostID, *addr, rateLabel(rate))
 		for {
 			c, derr := agentclient.DialAgent(*addr, hostID, certPEM, keyPEM, caPEM)
 			if derr != nil {
@@ -836,7 +902,7 @@ func cmdAgent(args []string) error {
 				time.Sleep(*retry)
 				continue
 			}
-			rerr := agentd.Run(c, hostID, key)
+			rerr := agentd.Run(c, hostID, key, rate)
 			c.Close()
 			if rerr == nil {
 				return nil
@@ -1005,6 +1071,38 @@ func modeLabel(mode string) string {
 	default:
 		return "增量备份"
 	}
+}
+
+// parseRateLimit 解析限速文本：纯数字 = 字节；支持 KB/MB/GB 后缀；
+// 空或 0 = 不限速。
+func parseRateLimit(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	up := strings.ToUpper(s)
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(up, "KB"):
+		mult, up = 1024, strings.TrimSpace(up[:len(up)-2])
+	case strings.HasSuffix(up, "MB"):
+		mult, up = 1024*1024, strings.TrimSpace(up[:len(up)-2])
+	case strings.HasSuffix(up, "GB"):
+		mult, up = 1024*1024*1024, strings.TrimSpace(up[:len(up)-2])
+	}
+	f, err := strconv.ParseFloat(up, 64)
+	if err != nil || f < 0 {
+		return 0, fmt.Errorf("限速格式非法: %q（示例: 512KB、10MB、0）", s)
+	}
+	return int64(f * float64(mult)), nil
+}
+
+// rateLabel 限速展示文本。
+func rateLabel(bps int64) string {
+	if bps <= 0 {
+		return "不限速"
+	}
+	return human(bps) + "/s"
 }
 
 // cmdRemoteImageRestore 以一次性 agent 身份恢复远程镜像：

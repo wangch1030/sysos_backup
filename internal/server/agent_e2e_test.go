@@ -80,7 +80,7 @@ func (e *agentEnv) startAgent(t *testing.T, hostID string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	go agentd.Run(c, hostID, e.repoKey)
+	go agentd.Run(c, hostID, e.repoKey, 0) // 0 = 不限速
 	waitFor(t, "agent "+hostID+" 注册", func() bool {
 		_, ok := e.srv.agents.get(hostID)
 		return ok
@@ -299,5 +299,27 @@ func TestAdminAPI(t *testing.T) {
 	resp.Body.Close()
 	if len(tasksResp.Tasks) != 0 {
 		t.Fatalf("任务列表应为空: %+v", tasksResp.Tasks)
+	}
+}
+
+// TestAgentDispatchRateLimit 验证任务级限速字段贯通派发链路且不影响完成
+// （限速精度由 internal/ratelimit 单元测试覆盖，这里验证链路可用）。
+func TestAgentDispatchRateLimit(t *testing.T) {
+	env := newAgentEnv(t)
+	env.startAgent(t, "host-a")
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 1<<20)
+	if _, err := cryptorand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "r.bin"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	task := env.submitAndRun(t, "backup", "host-a", wire.TaskMsg{Source: src, RateLimitKB: 256})
+	if task.Status != TaskDone {
+		t.Fatalf("限速派发任务应完成: %+v", task)
 	}
 }

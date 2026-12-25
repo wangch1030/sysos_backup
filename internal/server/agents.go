@@ -367,16 +367,17 @@ func (s *Server) AdminHandler(token string) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"tasks": s.tasks.List()})
 		case http.MethodPost:
 			var req struct {
-				Kind     string `json:"kind"`
-				Host     string `json:"host"`
-				Source   string `json:"source"`
-				Device   string `json:"device"`
-				Tag      string `json:"tag"`
-				Mode     string `json:"mode"`
-				Dest     string `json:"dest"`
-				Snapshot string `json:"snapshot_id"`
-				Image    string `json:"image_id"`
-				ZeroFill bool   `json:"zero_fill"`
+				Kind        string `json:"kind"`
+				Host        string `json:"host"`
+				Source      string `json:"source"`
+				Device      string `json:"device"`
+				Tag         string `json:"tag"`
+				Mode        string `json:"mode"`
+				Dest        string `json:"dest"`
+				Snapshot    string `json:"snapshot_id"`
+				Image       string `json:"image_id"`
+				ZeroFill    bool   `json:"zero_fill"`
+				RateLimitKB int    `json:"rate_limit_kb"` // 传输限速（KB/s，0=用 agent 默认）
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体解析失败"})
@@ -385,7 +386,7 @@ func (s *Server) AdminHandler(token string) http.Handler {
 			params := wire.TaskMsg{
 				Kind: req.Kind, Source: req.Source, Device: req.Device, Tag: req.Tag,
 				Mode: req.Mode, Dest: req.Dest, SnapshotID: req.Snapshot,
-				ImageID: req.Image, ZeroFill: req.ZeroFill,
+				ImageID: req.Image, ZeroFill: req.ZeroFill, RateLimitKB: req.RateLimitKB,
 			}
 			t, err := s.tasks.Submit(req.Kind, req.Host, params)
 			if err != nil {

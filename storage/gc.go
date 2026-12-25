@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // 恢复点删除与孤儿块回收。
@@ -17,6 +19,9 @@ import (
 
 // DeleteSnapshot 删除一个快照（恢复点）文档。
 // 其引用的块成为孤儿块，运行 GC 后才会物理回收。
+//
+// 删除保护：锁定期内（LockSnapshot）的快照拒绝删除；文档不可读时
+// 同样拒绝——读不到锁状态就无法证明它没被锁（宁可拒绝，不可误删）。
 func (r *Repo) DeleteSnapshot(id string) error {
 	if !ValidSnapshotID(id) {
 		return fmt.Errorf("storage: 非法快照 ID %.64q", id)
@@ -28,7 +33,68 @@ func (r *Repo) DeleteSnapshot(id string) error {
 		}
 		return err
 	}
+	s, err := r.LoadSnapshot(id)
+	if err != nil {
+		return fmt.Errorf("storage: 快照 %s 无法读取，拒绝删除: %w", id, err)
+	}
+	if s.LockedUntil > time.Now().UnixNano() {
+		return fmt.Errorf("storage: 快照 %s 已锁定至 %s，拒绝删除", id,
+			time.Unix(0, s.LockedUntil).Format("2006-01-02 15:04:05"))
+	}
 	return os.Remove(p)
+}
+
+// LockSnapshot 把快照锁定到指定时刻：锁定期内删除与保留策略裁剪
+// 都会拒绝该恢复点（防勒索/防误删的阶段一语义：纯元数据，无需解密）。
+func (r *Repo) LockSnapshot(id string, until time.Time) error {
+	if !ValidSnapshotID(id) {
+		return fmt.Errorf("storage: 非法快照 ID %.64q", id)
+	}
+	s, err := r.LoadSnapshot(id)
+	if err != nil {
+		return err
+	}
+	s.LockedUntil = until.UnixNano()
+	return r.overwriteSnapshotDoc(s)
+}
+
+// UnlockSnapshot 解除快照锁定。
+func (r *Repo) UnlockSnapshot(id string) error {
+	if !ValidSnapshotID(id) {
+		return fmt.Errorf("storage: 非法快照 ID %.64q", id)
+	}
+	s, err := r.LoadSnapshot(id)
+	if err != nil {
+		return err
+	}
+	s.LockedUntil = 0
+	return r.overwriteSnapshotDoc(s)
+}
+
+// overwriteSnapshotDoc 原子覆写快照文档（锁定状态变更专用）。
+// SaveSnapshot 保持"只增不改"语义；锁定/解锁属于元数据管理操作，
+// 不改文件树与块引用，因此允许覆写。
+func (r *Repo) overwriteSnapshotDoc(s *Snapshot) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	if r.Encrypted() {
+		if b, err = sealDoc(r.key, b); err != nil {
+			return err
+		}
+	}
+	dir := r.snapshotDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(dir, s.ID+r.snapshotExt(), b); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // DeleteImage 删除一个镜像恢复点文档；语义同 DeleteSnapshot。
