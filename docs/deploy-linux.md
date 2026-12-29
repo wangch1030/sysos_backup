@@ -202,7 +202,22 @@ sysos_backup backup /var/backups/sysos-backup-self /etc/sysos-backup --tag self-
 注意：备份运行中的仓库得到的是**崩溃一致性**快照；更稳妥的做法是停机窗口备份，
 或依赖仓库自身的原子落盘与 `verify`。
 
-## 9. 故障排查
+## 9. Linux 冒烟自测
+
+部署前后建议在目标 Linux 服务器上跑一遍全链路冒烟（构建、单元测试、
+加密仓库文件备份/恢复、整机镜像备份/恢复、完整性校验、删除保护、
+服务健康检查）：
+
+```bash
+bash deploy/smoke-linux.sh    # 依赖 go ≥ 1.23 与 curl；任何一步失败即非零退出
+```
+
+开发侧的 Linux 门禁：`GOOS=linux go vet ./...`（含 Unix 标签测试文件的
+类型检查）与 `GOOS=linux go test -c`（测试二进制交叉编译）。真实块设备
+（`/dev/sd*`）上的整机备份需要 root 与可写的裸设备访问，冒烟脚本用
+文件盘覆盖同一条代码路径。
+
+## 10. 故障排查
 
 | 现象 | 排查 |
 |---|---|

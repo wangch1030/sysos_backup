@@ -144,7 +144,8 @@ sudo systemctl enable --now sysos-backup-agent.timer
 ```
 
 完整步骤（证书签发、防火墙、镜像备份权限、升级回滚、故障排查）见
-[docs/deploy-linux.md](docs/deploy-linux.md)。
+[docs/deploy-linux.md](docs/deploy-linux.md)。部署前后建议跑一遍
+Linux 全链路冒烟自测：`bash deploy/smoke-linux.sh`。
 
 ## 授权许可（产品使用许可）
 
