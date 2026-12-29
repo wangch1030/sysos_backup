@@ -108,6 +108,77 @@ func (s *Server) handleEnrolled(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"hosts": out})
 }
 
+// ---- 节点视图聚合 ----
+
+// nodeAgg 是节点某一类备份的恢复点汇总。
+type nodeAgg struct {
+	Count      int   `json:"count"`
+	LatestTime int64 `json:"latest_time,omitempty"` // UnixNano
+	LatestSize int64 `json:"latest_size,omitempty"` // 最新恢复点规模
+}
+
+// nodeInfo 是节点视图的一行：文件备份与操作系统整机备份分开呈现。
+type nodeInfo struct {
+	Host       string  `json:"host"`
+	Online     bool    `json:"online"`
+	Busy       bool    `json:"busy,omitempty"`
+	LastSeen   int64   `json:"last_seen,omitempty"`
+	EnrolledAt int64   `json:"enrolled_at,omitempty"`
+	Files      nodeAgg `json:"files"`  // 文件备份（快照恢复点）
+	Images     nodeAgg `json:"images"` // 整机备份（镜像恢复点）
+}
+
+// handleNodes 聚合节点视图：已登记/在线节点，及每个节点的
+// 文件备份与操作系统整机备份统计（恢复点数/最近时间/最近规模）。
+// 两类备份分开聚合——产品语义上它们是两种不同的保护对象。
+func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgent(w) {
+		return
+	}
+	seen := map[string]*nodeInfo{}
+	get := func(host string) *nodeInfo {
+		if n, ok := seen[host]; ok {
+			return n
+		}
+		n := &nodeInfo{Host: host}
+		seen[host] = n
+		return n
+	}
+	for _, rec := range s.loadHostRecords() {
+		get(rec.Host).EnrolledAt = rec.IssuedAt.UnixNano()
+	}
+	for _, a := range s.agentServer.Agents() {
+		n := get(a.Host)
+		n.Online, n.Busy = true, a.Busy
+		n.LastSeen = a.LastSeen.UnixNano()
+		if n.EnrolledAt == 0 {
+			n.EnrolledAt = a.Connected.UnixNano()
+		}
+	}
+	// 文件备份（快照索引）按节点分组。
+	for _, e := range s.agentServer.SnapshotIndex() {
+		n := get(e.Host)
+		n.Files.Count++
+		if e.Time > n.Files.LatestTime {
+			n.Files.LatestTime, n.Files.LatestSize = e.Time, e.RawSize
+		}
+	}
+	// 整机备份（镜像元数据）按节点分组。
+	for _, m := range s.agentServer.ImageMetas() {
+		n := get(m.Host)
+		n.Images.Count++
+		if m.Time > n.Images.LatestTime {
+			n.Images.LatestTime, n.Images.LatestSize = m.Time, m.DiskSize
+		}
+	}
+	out := make([]nodeInfo, 0, len(seen))
+	for _, n := range seen {
+		out = append(out, *n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": out})
+}
+
 // handleEnroll 为主机签发 agent 凭据并登记。
 // 重复签发同一主机 = 重新生成证书（旧证书作废需待其过期，v1 无 CRL）。
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {

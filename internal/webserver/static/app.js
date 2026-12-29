@@ -8,15 +8,15 @@ const imgCache = {};  // 镜像行 remote 标记缓存
 
 const SUBS = {
   overview: "仓库总览与最近活动",
-  snapshots: "文件备份的恢复点（快照，含 agent 远程备份）",
-  images: "整机块级镜像的恢复点",
+  snapshots: "文件备份的恢复点（快照，含各节点远程备份）",
+  images: "操作系统整机备份的恢复点（块级镜像）",
   tasks: "备份 / 恢复 / 校验任务的实时进度",
-  schedules: "定时备份策略",
-  hosts: "主机接入（签发凭据 / 下载 agent）与在线状态",
+  schedules: "定时备份策略（文件备份与整机镜像）",
+  hosts: "节点管理：文件备份与整机备份分开呈现，支持还原到其他节点",
   notify: "失败告警与成功通知的外发渠道",
-  settings: "加密状态与口令管理",
+  settings: "加密状态、许可与账户管理",
 };
-const TITLES = { overview: "概览", snapshots: "文件快照", images: "镜像", tasks: "任务", schedules: "调度", hosts: "主机", notify: "通知", settings: "设置" };
+const TITLES = { overview: "概览", snapshots: "文件备份", images: "整机备份", tasks: "任务", schedules: "调度", hosts: "节点", notify: "通知", settings: "设置" };
 
 /* ---------- 基础 ---------- */
 function esc(s) {
@@ -597,23 +597,31 @@ async function newSchedDialog() {
   };
 }
 
-/* ---------- 主机（接入 + 在线状态） ---------- */
+/* ---------- 节点（文件备份与操作系统整机备份分开呈现） ---------- */
 async function renderHosts(el) {
-  const [ag, en, hosts] = await Promise.all([
+  const [ag, nodesResp, hosts] = await Promise.all([
     api("/api/agents").catch(() => ({ enabled: false, agents: [] })),
-    api("/api/agents/enrolled").catch(() => ({ hosts: [] })),
+    api("/api/nodes").catch(() => ({ nodes: [] })),
     api("/api/hosts").catch(() => ({ hosts: [] })),
   ]);
   state.agentsEnabled = !!ag.enabled;
   state.agents = ag.agents || [];
+  const nodes = nodesResp.nodes || [];
 
-  const onlineRows = (ag.agents || []).map((a) => `<tr>
-    <td>${esc(a.host)}</td><td>${fmtTime(a.connected)}</td><td>${fmtTime(a.last_seen)}</td>
-    <td><span class="badge ${a.busy ? "" : "done"}">${a.busy ? "执行任务中" : "空闲"}</span></td></tr>`).join("");
-  const enrolledRows = (en.hosts || []).map((h) => `<tr>
-    <td>${esc(h.host)}</td><td>${fmtTime(h.issued_at)}</td>
-    <td><span class="badge ${h.online ? "done" : "plain"}">${h.online ? "在线" : "离线"}</span></td>
-    <td><a href="${bundleUrl(h.host)}" download>下载接入包</a></td></tr>`).join("");
+  const agg = (a, unit) => a.count
+    ? `${a.count} ${unit} · 最近 ${fmtTime(a.latest_time)} · ${fmtBytes(a.latest_size)}`
+    : `<span class="muted">无</span>`;
+  const nodeRows = nodes.map((n) => `<tr>
+    <td>${esc(n.host)}</td>
+    <td><span class="badge ${n.online ? "done" : "plain"}">${!n.online ? "离线" : n.busy ? "在线·执行任务中" : "在线"}</span></td>
+    <td class="wrap">${agg(n.files, "个快照")}</td>
+    <td class="wrap">${agg(n.images, "个镜像")}</td>
+    <td class="wrap">
+      <button data-nfile="${esc(n.host)}">文件备份…</button>
+      <button data-nimg="${esc(n.host)}">整机备份…</button>
+      <button data-nrestore="${esc(n.host)}">恢复…</button>
+      ${n.enrolled_at ? ` <a href="${bundleUrl(n.host)}" download>凭据包</a>` : ""}
+    </td></tr>`).join("");
   const hostRows = (hosts.hosts || []).map((h) => `<tr><td>${esc(h.host)}</td><td class="num">${fmtNum(h.snapshots)}</td>
     <td class="num">${fmtNum(h.images)}</td><td>${fmtTime(h.last_backup)}</td>
     <td class="wrap">${(h.sources || []).map(esc).join("<br>")}</td></tr>`).join("");
@@ -625,26 +633,120 @@ async function renderHosts(el) {
 
   el.innerHTML = `
     ${enabledHint}
-    <div class="panel"><h3>在线 agent <span class="muted">${(ag.agents || []).length} 台</span>
+    <div class="panel"><h3>节点 <span class="muted">${nodes.length} 台 · 文件备份与操作系统整机备份按节点分开呈现；恢复可派发到任意在线节点</span>
       <button class="primary" id="btn-enroll">＋ 接入新主机</button></h3>
-      ${ag.enabled
-        ? (ag.agents || []).length
-          ? wrap(`<table><thead><tr><th>主机</th><th>接入时间</th><th>最近心跳</th><th>状态</th></tr></thead><tbody>${onlineRows}</tbody></table>`)
-          : `<div class="empty">${ICON_EMPTY}<p>暂无在线 agent。签发凭据并在目标主机安装后，这里会显示连接状态。</p></div>`
-        : ""}
+      ${nodes.length
+        ? wrap(`<table><thead><tr><th>节点</th><th>状态</th><th>文件备份（快照）</th><th>整机备份（镜像）</th><th>操作</th></tr></thead><tbody>${nodeRows}</tbody></table>`)
+        : `<div class="empty">${ICON_EMPTY}<p>还没有节点。点击"接入新主机"签发凭据并生成下载包，安装后即可对节点做文件备份与整机备份。</p></div>`}
     </div>
-    <div class="panel"><h3>已签发凭据的主机 <span class="muted">${(en.hosts || []).length} 台</span></h3>
-      ${(en.hosts || []).length
-        ? wrap(`<table><thead><tr><th>主机</th><th>签发时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${enrolledRows}</tbody></table>`)
-        : `<div class="empty">${ICON_EMPTY}<p>暂无记录。点击"接入新主机"签发凭据并生成下载包。</p></div>`}
-    </div>
-    <div class="panel"><h3>仓库活动（按主机） <span class="muted">本地仓库快照/镜像统计</span></h3>
+    <div class="panel"><h3>仓库活动（按主机） <span class="muted">本机仓库快照/镜像统计</span></h3>
       ${(hosts.hosts || []).length
         ? wrap(`<table><thead><tr><th>主机</th><th class="num">快照</th><th class="num">镜像</th><th>最近备份</th><th>备份源</th></tr></thead><tbody>${hostRows}</tbody></table>`)
         : `<div class="empty">${ICON_EMPTY}<p>暂无主机数据。完成一次备份后这里会出现记录。</p></div>`}
     </div>`;
   const btn = $("#btn-enroll");
   if (btn) btn.onclick = enrollDialog;
+  document.querySelectorAll("[data-nfile]").forEach((b) => { b.onclick = () => nodeFileBackupDialog(b.dataset.nfile); });
+  document.querySelectorAll("[data-nimg]").forEach((b) => { b.onclick = () => nodeImageBackupDialog(b.dataset.nimg); });
+  document.querySelectorAll("[data-nrestore]").forEach((b) => { b.onclick = () => nodeRestoreDialog(b.dataset.nrestore); });
+}
+
+/* 节点操作：文件备份 / 整机备份 / 恢复（可还原到其他节点） */
+function nodeFileBackupDialog(node) {
+  openModal(`文件备份到节点 ${node}`, `
+    <label class="field"><span>备份源目录（该节点上的路径）</span><input id="n-src" placeholder="例如 /home/user/data"></label>
+    <label class="field"><span>备份模式</span><select id="n-mode">
+      <option value="incremental">增量（相对上一个快照，默认）</option>
+      <option value="full">完全（读取全部文件，块仍去重）</option>
+      <option value="differential">累计增量（相对最近一次完全备份）</option>
+    </select></label>
+    <label class="field"><span>标签（可选）</span><input id="n-tag" placeholder="例如 每日"></label>
+    <p class="muted">任务派发到该节点的常驻 agent 执行，进度见任务页。</p>`,
+    `<button class="primary" id="n-go">派发文件备份</button>`);
+  $("#n-go").onclick = async () => {
+    const src = $("#n-src").value.trim();
+    if (!src) { toast("请填写备份源目录", true); return; }
+    try {
+      await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "backup", host: node, source: src, mode: $("#n-mode").value, tag: $("#n-tag").value.trim() }) });
+      closeModal(); toast(`文件备份已派发到 ${node}`); setView("tasks");
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
+function nodeImageBackupDialog(node) {
+  openModal(`操作系统整机备份：节点 ${node}`, `
+    <label class="field"><span>磁盘 / 镜像文件（该节点上的设备）</span><input id="n-dev" placeholder="例如 /dev/sda"></label>
+    <label class="field"><span>标签（可选）</span><input id="n-tag"></label>
+    <p class="muted">整机块级镜像：解析 GPT/MBR、跳过未分区空隙与零块；运行中的系统建议配合 LVM/VSS 快照或停机窗口。进度见任务页。</p>`,
+    `<button class="primary" id="n-go">派发整机备份</button>`);
+  $("#n-go").onclick = async () => {
+    const dev = $("#n-dev").value.trim();
+    if (!dev) { toast("请填写磁盘/镜像文件", true); return; }
+    try {
+      await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "image-backup", host: node, device: dev, tag: $("#n-tag").value.trim() }) });
+      closeModal(); toast(`整机备份已派发到 ${node}`); setView("tasks");
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
+// nodeRestoreDialog 节点恢复：选恢复点（文件快照或整机镜像）→ 选目标节点
+// （可以是其他节点——异机还原）→ 目标路径。派发到目标节点的 agent 执行。
+async function nodeRestoreDialog(node) {
+  const [snaps, imgs, ag] = await Promise.all([
+    api("/api/snapshots").catch(() => ({ snapshots: [] })),
+    api("/api/images").catch(() => ({ remote_images: [] })),
+    api("/api/agents").catch(() => ({ agents: [] })),
+  ]);
+  const fSnaps = (snaps.snapshots || []).filter((s) => s.remote && s.host === node);
+  const fImgs = (imgs.remote_images || []).filter((m) => m.host === node);
+  if (!fSnaps.length && !fImgs.length) {
+    toast(`节点 ${node} 还没有可恢复的恢复点（先做一次文件备份或整机备份）`, true);
+    return;
+  }
+  const targets = (ag.agents || []).map((a) => a.host);
+  const snapOpts = fSnaps.map((s) => `<option value="${esc(s.id)}">${esc(s.id)} · ${fmtTime(s.time)} · ${modeName(s.mode)} · ${fmtBytes(s.raw_size)}</option>`).join("");
+  const imgOpts = fImgs.map((m) => `<option value="${esc(m.id)}">${esc(m.id)} · ${fmtTime(m.time)} · ${fmtBytes(m.disk_size)} · ${esc((m.layout || {}).style || "")}</option>`).join("");
+  const typeOpts = [
+    fSnaps.length ? `<option value="snap">文件快照（${fSnaps.length} 个）</option>` : "",
+    fImgs.length ? `<option value="img">整机镜像（${fImgs.length} 个）</option>` : "",
+  ].join("");
+  const targetOpts = targets.map((h) => `<option value="${esc(h)}"${h === node ? " selected" : ""}>${esc(h)}${h === node ? "（本源节点）" : ""}</option>`).join("");
+  openModal(`恢复节点 ${node} 的数据`, `
+    <label class="field"><span>恢复点类型</span><select id="r-type">${typeOpts}</select></label>
+    <div id="r-snap-wrap"><label class="field"><span>文件快照</span><select id="r-snap">${snapOpts}</select></label></div>
+    <div id="r-img-wrap" class="hidden"><label class="field"><span>整机镜像</span><select id="r-img">${imgOpts}</select></label></div>
+    <label class="field"><span>目标节点（可还原到其他节点）</span><select id="r-target">${targetOpts}</select></label>
+    <label class="field"><span id="r-dest-label">目标目录（目标节点上的路径）</span><input id="r-dest" placeholder="例如 /srv/restore"></label>
+    <p class="muted">恢复任务派发到<b>目标节点</b>的 agent 执行，进度见任务页。异机还原要求目标节点在线。</p>`,
+    `<button class="primary" id="r-go">派发恢复</button>`);
+  const sync = () => {
+    const t = $("#r-type").value;
+    $("#r-snap-wrap").classList.toggle("hidden", t !== "snap");
+    $("#r-img-wrap").classList.toggle("hidden", t !== "img");
+    $("#r-dest-label").textContent = t === "img" ? "目标磁盘 / 文件（目标节点上的设备）" : "目标目录（目标节点上的路径）";
+    $("#r-dest").placeholder = t === "img" ? "例如 /dev/sdb" : "例如 /srv/restore";
+  };
+  $("#r-type").onchange = sync;
+  sync();
+  $("#r-go").onclick = async () => {
+    const t = $("#r-type").value;
+    const target = $("#r-target").value;
+    const dest = $("#r-dest").value.trim();
+    if (!target) { toast("没有在线的目标节点", true); return; }
+    if (!dest) { toast("请填写恢复目标", true); return; }
+    try {
+      if (t === "snap") {
+        await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "restore", host: target, snapshot_id: $("#r-snap").value, dest }) });
+        toast(`文件恢复已派发到 ${target}`);
+      } else {
+        if (!confirm(`确认将整机镜像恢复到 ${target} 的 ${dest}？目标盘原有数据将被覆盖！`)) return;
+        await api("/api/dispatch", { method: "POST", body: JSON.stringify({ kind: "image-restore", host: target, image_id: $("#r-img").value, dest }) });
+        toast(`整机恢复已派发到 ${target}`);
+      }
+      closeModal();
+      setView("tasks");
+    } catch (e) { toast(e.message, true); }
+  };
 }
 
 function bundleUrl(host) {

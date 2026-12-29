@@ -287,9 +287,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/login/passwd", s.authed(s.handleChangeLoginPassword))
 	mux.HandleFunc("POST /api/repo/passwd", s.authed(s.handleChangeRepoPassword))
 
-	// agent 编排（主机接入 / 任务派发 / 程序下载）
+	// agent 编排（主机接入 / 任务派发 / 程序下载 / 节点视图）
 	mux.HandleFunc("GET /api/agents", s.authed(s.handleAgents))
 	mux.HandleFunc("GET /api/agents/enrolled", s.authed(s.handleEnrolled))
+	mux.HandleFunc("GET /api/nodes", s.authed(s.handleNodes))
 	mux.HandleFunc("POST /api/agents/enroll", s.authed(s.licensed(s.handleEnroll)))
 	mux.HandleFunc("GET /api/agents/bundle", s.authed(s.handleAgentBundle))
 	mux.HandleFunc("GET /api/agent/binary", s.authed(s.handleAgentBinary))

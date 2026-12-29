@@ -243,3 +243,39 @@ func waitTask(t *testing.T, ts *httptest.Server, token, id string) map[string]an
 	t.Fatal("任务超时未结束")
 	return nil
 }
+
+// TestWebNodesAggregation 验证节点视图聚合：编排未启用 → 400；
+// 登记节点后出现在列表（离线、恢复点计数为 0）。
+func TestWebNodesAggregation(t *testing.T) {
+	// 未启用编排：400
+	_, tsPlain := newTestServer(t)
+	token := login(t, tsPlain)
+	res, _ := get(t, tsPlain, "/api/nodes", token)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("未启用编排应 400，实际 %d", res.StatusCode)
+	}
+
+	// 启用编排 + 登记一个节点
+	_, ts, _ := newAgentTestServer(t)
+	token = login(t, ts)
+	res = post(t, ts, "/api/agents/enroll", `{"host_id":"node-agg"}`, token)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("登记应 200，实际 %d", res.StatusCode)
+	}
+	_, body := get(t, ts, "/api/nodes", token)
+	nodes, _ := body["nodes"].([]any)
+	if len(nodes) != 1 {
+		t.Fatalf("应有 1 个节点: %+v", body["nodes"])
+	}
+	n := nodes[0].(map[string]any)
+	if n["host"] != "node-agg" || n["online"] != false {
+		t.Fatalf("节点内容不对: %+v", n)
+	}
+	files := n["files"].(map[string]any)
+	images := n["images"].(map[string]any)
+	if files["count"].(float64) != 0 || images["count"].(float64) != 0 {
+		t.Fatalf("新节点计数应为 0: %+v", n)
+	}
+}

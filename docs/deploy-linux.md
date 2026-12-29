@@ -112,7 +112,7 @@ server {
 # 服务端（推荐）：控制台同进程启用 mTLS 接入 + 任务编排
 sysos_backup web serve /var/lib/sysos-backup --addr 127.0.0.1:8080 \
     --mtls-addr :8443 --server-dir /var/lib/sysos-backup-server
-# 之后在控制台「主机」页签发凭据、下载 agent 接入包与程序，无需命令行 add-host。
+# 之后在控制台「节点」页签发凭据、下载 agent 接入包与程序，无需命令行 add-host。
 
 # 带宽受限（生产网/广域网）时，agent 可加全局限速，任务级限速可覆盖：
 #   sysos_backup agent run ... --rate-limit 512KB
@@ -154,7 +154,11 @@ curl -s -H "Authorization: Bearer $TOKEN" $API/tasks/<任务ID>
 ```
 
 任务记录在内存中（进程重启后历史不保留；备份产物本身在存储中不受影响）。
-控制台的任务/主机页集成是后续里程碑，当前以管理 API 为准。
+
+日常操作推荐用控制台「节点」页：每个节点一行，**文件备份（快照）与
+整机备份（镜像）分开呈现**；每节点有「文件备份…」「整机备份…」「恢复…」
+三个入口——恢复对话框里选恢复点后，**目标节点可以是其他在线节点**
+（异机还原），进度统一在任务页查看。管理 API 适合脚本化/集成场景。
 
 ### 5.4 模式二：定时自跑
 
