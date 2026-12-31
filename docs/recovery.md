@@ -36,8 +36,10 @@ GCM 认证标签），坏块会当场报错而不是静默写坏数据。恢复�
 
 ## 3. 裸机还原（场景④）
 
-原机无法启动、或要把整机镜像落到全新硬件时，用**任意 Linux 启动 U 盘**
-（Ubuntu/Debian -live 等均可）引导，然后：
+原机无法启动、或要把整机镜像落到全新硬件时，首选本项目自带的**救援介质**：
+`deploy/rescue/mkrescue-iso.sh` 一键构建（busybox + sysos_backup + 引导还原/
+备份菜单，VM 自检验证过，见 [deploy/rescue/README.md](../deploy/rescue/README.md)）；
+任意 Linux live U 盘（Ubuntu/Debian -live 等）也可以。引导后：
 
 ### 3.1 准备工具与凭据
 
