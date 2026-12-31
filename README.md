@@ -104,7 +104,7 @@ go test ./...
 - [x] 块级镜像备份（GPT/MBR 感知、跳过未分区空隙与零块、thin 恢复）
 - [x] 位图采集器（ext4 位图 / NTFS $Bitmap，跳过分区内未分配簇；失败自动退化）
 - [ ] 镜像一致性快照（Windows VSS / Linux LVM）
-- [ ] 裸机恢复介质（WinPE / Linux ISO）与引导修复
+- [x] 裸机恢复介质（Linux ISO：deploy/rescue）与引导修复（WinPE 待定）
 - [x] server / agent 拆分（mTLS + 帧协议，E2E 加密，服务端只存密文与索引）
 - [x] 服务端任务编排：常驻 agent 守护进程、任务派发、异机恢复、管理 API
 - [x] 备份模式：完全 / 增量 / 累计增量（differential）
@@ -113,7 +113,7 @@ go test ./...
 - [x] 节点视图：每节点文件备份与整机备份分开呈现，恢复可派发到任意在线节点（异机还原）
 - [x] 镜像完整性校验（CLI image-verify + 控制台）
 - [x] 恢复指南：四种恢复场景 + 裸机还原与引导修复（docs/recovery.md）
-- [ ] 恢复介质 ISO（定制 WinPE / Linux，内置工具一键还原）
+- [x] 恢复介质 ISO（Linux：一键构建 + 引导还原/备份 + VM 自检验证；WinPE 待定）
 - [x] 恢复点删除 + 孤儿块回收（GC）+ 调度保留策略（retain N 份）
 - [x] 告警通知外发（webhook / 邮件 SMTP，控制台配置 + 测试发送）
 - [x] 容量水位告警（阈值外发通知）+ GFS 分级保留（日/周/月/年 + 模拟预览）
@@ -146,6 +146,10 @@ sudo systemctl enable --now sysos-backup-agent.timer
 完整步骤（证书签发、防火墙、镜像备份权限、升级回滚、故障排查）见
 [docs/deploy-linux.md](docs/deploy-linux.md)。部署前后建议跑一遍
 Linux 全链路冒烟自测：`bash deploy/smoke-linux.sh`。
+
+系统盘故障需要裸机还原时，用 `deploy/rescue` 构建救援 ISO
+（引导还原/备份菜单 + 自检模式，VM 验证通过）：
+[deploy/rescue/README.md](deploy/rescue/README.md)。
 
 ## 授权许可（产品使用许可）
 
